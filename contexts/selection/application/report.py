@@ -16,6 +16,26 @@ SECTIONS = [
 ]
 
 
+def _stage_updated_at(stage: dict[str, Any], default: str) -> str:
+    """FR-013：数据更新时间取各阶段真实抓取/缓存时间，不用报告生成时间冒充。"""
+    data = stage.get("data") if isinstance(stage.get("data"), dict) else {}
+
+    def _find(obj: Any, depth: int = 0) -> str | None:
+        if depth > 3 or not isinstance(obj, dict):
+            return None
+        for key in ("data_timestamp", "fetched_at", "updated_at", "as_of"):
+            val = obj.get(key)
+            if val:
+                return str(val)
+        for key in ("stats", "trend", "external", "platforms", "inputs"):
+            found = _find(obj.get(key), depth + 1)
+            if found:
+                return found
+        return None
+
+    return _find(data) or default
+
+
 def build_markdown_report(result: dict[str, Any]) -> str:
     try:
         sc = result.get("score") or {}
@@ -50,7 +70,8 @@ def build_markdown_report(result: dict[str, Any]) -> str:
             summary = (s.get("summary") or "").replace("|", "｜").replace("\n", " ")[:110]
             ev = "；".join(f"{h.get('label')}={h.get('value')}" for h in (s.get("highlights") or [])[:3]) or (s.get("source") or "—")
             ev = ev.replace("|", "｜").replace("\n", " ")[:110]
-            lines.append(f"| {s['index']}. {s['name']}：{summary} | {str(s.get('source') or '—').replace('|', '｜')} | {ev} | {conf_label.get(s.get('confidence'), s.get('confidence') or '—')} | {updated} |")
+            stage_updated = _stage_updated_at(s, updated)
+            lines.append(f"| {s['index']}. {s['name']}：{summary} | {str(s.get('source') or '—').replace('|', '｜')} | {ev} | {conf_label.get(s.get('confidence'), s.get('confidence') or '—')} | {stage_updated} |")
         lines += ["", "## 各阶段明细", ""]
         for key, title in SECTIONS:
             s = stages.get(key)

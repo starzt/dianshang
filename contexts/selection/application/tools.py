@@ -17,6 +17,7 @@ from contexts.selection.infrastructure import trends as trends_mod
 from contexts.selection.domain.intent import INTENT_LABELS
 
 TOOLS_DIR = config.CACHE_DIR / "research" / "tools"
+_MEM_CACHE: dict[str, tuple[float, dict]] = {}
 
 
 def _ttl() -> float:
@@ -35,6 +36,16 @@ def _cache_path(tool: str, params: dict[str, Any]) -> Path:
 def _cache_get(tool: str, params: dict[str, Any]) -> dict | None:
     if not config.ERP["cache_enabled"]:
         return None
+    mem_key = f"{tool}|{json.dumps(params, ensure_ascii=False, sort_keys=True, default=str)}"
+    mem = _MEM_CACHE.get(mem_key)
+    if mem and time.time() - mem[0] < _ttl():
+        raw = dict(mem[1])
+        raw["hit_count"] = int(raw.get("hit_count") or 0) + 1
+        _MEM_CACHE[mem_key] = (mem[0], raw)
+        out = dict(raw["data"])
+        out["cached"] = True
+        out["cache_entry"] = {k: raw.get(k) for k in ("key", "created_at", "ttl_hours", "hit_count")}
+        return out
     fp = _cache_path(tool, params)
     if not fp.exists():
         return None
@@ -46,6 +57,7 @@ def _cache_get(tool: str, params: dict[str, Any]) -> dict | None:
                 fp.write_text(json.dumps(raw, ensure_ascii=False, default=str), encoding="utf-8")
             except OSError:
                 pass
+            _MEM_CACHE[mem_key] = (float(raw.get("fetched_at") or time.time()), raw)
             out = dict(raw["data"])
             out["cached"] = True
             out["cache_entry"] = {k: raw.get(k) for k in ("key", "created_at", "ttl_hours", "hit_count")}
@@ -59,15 +71,17 @@ def _cache_put(tool: str, params: dict[str, Any], data: dict[str, Any]) -> None:
     try:
         TOOLS_DIR.mkdir(parents=True, exist_ok=True)
         now = time.time()
-        _cache_path(tool, params).write_text(json.dumps({
-            "fetched_at": now, "created_at": now, "key": _cache_path(tool, params).stem,
-            "ttl_hours": float(config.RESEARCH.get("tool_cache_hours", 6.0)), "hit_count": 0,
-            "tool": tool, "params": params, "data": data}, ensure_ascii=False, default=str), encoding="utf-8")
+        payload = {"fetched_at": now, "created_at": now, "key": _cache_path(tool, params).stem,
+                   "ttl_hours": float(config.RESEARCH.get("tool_cache_hours", 6.0)), "hit_count": 0,
+                   "tool": tool, "params": params, "data": data}
+        _MEM_CACHE[f"{tool}|{json.dumps(params, ensure_ascii=False, sort_keys=True, default=str)}"] = (now, payload)
+        _cache_path(tool, params).write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
     except OSError:
         pass
 
 
 def clear_cache() -> int:
+    _MEM_CACHE.clear()
     n = 0
     if TOOLS_DIR.exists():
         for p in TOOLS_DIR.glob("*.json"):
@@ -105,7 +119,7 @@ def run_tool(intent: str, params: dict[str, Any], use_cache: bool = True) -> dic
     if intent not in INTENT_LABELS or intent in ("full_pipeline", "qna"):
         raise ToolError(f"不支持的单工具意图：{intent}")
     keyword = str(params.get("keyword") or "").strip()
-    marketplace = str(params.get("marketplace") or "US").upper()
+    marketplace = str(params.get("marketplace") or config.RESEARCH.get("default_marketplace", "US")).upper()
     if not keyword:
         raise ToolError("缺少关键词")
     cache_params = {"keyword": keyword, "marketplace": marketplace,
@@ -134,7 +148,8 @@ def run_tool(intent: str, params: dict[str, Any], use_cache: bool = True) -> dic
                                         category=(selected or {}).get("category") or config.RESEARCH["profit_category"],
                                         dimensions_cm=tuple(float(params.get(k) or config.RESEARCH[f"profit_{k}"])
                                                             for k in ("length_cm", "width_cm", "height_cm")),
-                                        import_duty_rate=float(params["import_duty_rate"]) if params.get("import_duty_rate") not in (None, "") else None)
+                                        import_duty_rate=float(params["import_duty_rate"]) if params.get("import_duty_rate") not in (None, "") else None,
+                                        marketplace=marketplace)
             base.update({"profit": p, "confidence": "Medium", "source": "ERP exchange-rates + FBA 费用测算模型"})
         elif intent == "trend":
             timeframe = str(params.get("timeframe") or config.RESEARCH["default_timeframe"])
@@ -152,7 +167,8 @@ def run_tool(intent: str, params: dict[str, Any], use_cache: bool = True) -> dic
             # FR-003/FR-011：评论分析复用竞品阶段提取的 ASIN 列表
             comp = pipeline._competitor_step(sample, src)
             asins = [c.get("id") or c.get("asin") for c in (comp.get("data") or {}).get("competitors", [])]
-            stage = pipeline._review_step(sample, src, marketplace)
+            stage = pipeline._review_step(sample, src, marketplace, asins=asins,
+                                          max_reviews=int(params["max_reviews"]) if params.get("max_reviews") not in (None, "") else None)
             stage.setdefault("data", {})["asins"] = [a for a in asins if a]
             base.update({"stage": stage, "confidence": stage.get("confidence", "Low"), "source": stage.get("source"),
                          "asins": [a for a in asins if a]})
@@ -163,7 +179,9 @@ def run_tool(intent: str, params: dict[str, Any], use_cache: bool = True) -> dic
             base.update({"stage": stage, "confidence": stage.get("confidence", "Low"), "source": stage.get("source")})
         elif intent == "category":
             sample, src = _market_sample(keyword, marketplace, products, selected)
-            stage = pipeline._category_step(keyword, products, selected, sample, src == "amazon", fx_rate=fx_rate)
+            stage = pipeline._category_step(keyword, products, selected, sample, src == "amazon", fx_rate=fx_rate,
+                                            category_node=params.get("category_node") or params.get("category"),
+                                            depth=int(params["depth"]) if params.get("depth") not in (None, "") else None)
             base.update({"stage": stage, "confidence": stage.get("confidence", "Low"), "source": stage.get("source")})
         elif intent == "supplier":
             max_price_cny = params.get("max_price_cny")
@@ -172,25 +190,41 @@ def run_tool(intent: str, params: dict[str, Any], use_cache: bool = True) -> dic
                                             params.get("trial_qty"), params.get("moq"),
                                             ctx["quotes"], ctx["suppliers"], products,
                                             max_price_cny=float(max_price_cny) if max_price_cny not in (None, "") else None,
-                                            max_moq=int(max_moq) if max_moq not in (None, "") else None)
+                                            max_moq=int(max_moq) if max_moq not in (None, "") else None,
+                                            platform=params.get("platform"))
             base.update({"stage": stage, "confidence": stage.get("confidence", "Low"), "source": stage.get("source")})
         elif intent == "score":
-            sample, src = _market_sample(keyword, marketplace, products, selected)
-            mstage = pipeline._market_step(keyword, marketplace, products, selected)[0]
-            trend_stage, comp_stage = None, None
-            profit, sup_stage = None, None
+            mstage, sample, src = pipeline._market_step(keyword, marketplace, products, selected)
+            timeframe = str(params.get("timeframe") or config.RESEARCH["default_timeframe"])
+            try:
+                trend_data = trends_mod.fetch(keyword, marketplace, timeframe)
+            except Exception as exc:  # noqa: BLE001
+                trend_data = trends_mod._fallback(keyword, marketplace, timeframe, f"{type(exc).__name__}: {str(exc)[:100]}")
+            comp_stage = pipeline._competitor_step(sample, src)
             cat = pipeline._category_step(keyword, products, selected, sample, src == "amazon", fx_rate=fx_rate)
+            profit, sup_stage = None, None
             if fx_rate:
                 default_cost = round(config.RESEARCH["profit_cost_usd"] * fx_rate, 2)
                 erp_price, _price_src = pipeline.erp_price_usd(selected, fx_rate)
-                profit, _ = pipeline._profit_step(float(params.get("price_usd") or erp_price or config.RESEARCH["profit_price_usd"]),
-                                                  float(params.get("cost_cny") or (selected.get("cost") if selected and selected.get("cost") else default_cost)),
-                                                  fx_rate, params.get("weight_kg"), params.get("extra_freight_cny") or 0.0,
-                                                  (selected or {}).get("category") or config.RESEARCH["profit_category"], {})
-            trend_stage = {"data": trends_mod._fallback(keyword, marketplace, config.RESEARCH["default_timeframe"], "单工具评分不重新请求 Google Trends")}
-            stage = pipeline._score_step(keyword, marketplace, str(ctx.get("sku") or params.get("sku") or ""), sample, src, trend_stage["data"],
-                                         mstage["data"].get("stats") or {}, (comp_stage or {}).get("data", {}).get("price") or {},
-                                         profit, sup_stage, cat.get("data") or {}, None, None)
+                price_val = float(params.get("price_usd") or erp_price or config.RESEARCH["profit_price_usd"])
+                cost_val = float(params.get("cost_cny") or (selected.get("cost") if selected and selected.get("cost") else default_cost))
+                profit, _ = pipeline._profit_step(price_val, cost_val, fx_rate, params.get("weight_kg"),
+                                                  params.get("extra_freight_cny") or 0.0,
+                                                  (selected or {}).get("category") or config.RESEARCH["profit_category"],
+                                                  {"marketplace": marketplace}, marketplace=marketplace)
+                sup_stage = pipeline._supplier_step(
+                    keyword, str(ctx.get("sku") or params.get("sku") or ""), cost_val, fx_rate,
+                    params.get("trial_qty"), params.get("moq"), ctx["quotes"], ctx["suppliers"], products,
+                    max_price_cny=float(params["max_price_cny"]) if params.get("max_price_cny") not in (None, "") else None,
+                    max_moq=int(params["max_moq"]) if params.get("max_moq") not in (None, "") else None)
+            assumptions = {
+                "price_source": "用户输入" if params.get("price_usd") else ("ERP 商品售价" if selected and selected.get("price") else "默认示例售价"),
+                "cost_source": "用户输入" if params.get("cost_cny") else ("ERP 商品采购成本" if selected and selected.get("cost") else "默认示例成本"),
+            }
+            stage = pipeline._score_step(keyword, marketplace, str(ctx.get("sku") or params.get("sku") or ""), sample, src,
+                                         trend_data, (mstage.get("data") or {}).get("stats") or {},
+                                         (comp_stage.get("data") or {}).get("price") or {},
+                                         profit, sup_stage, cat.get("data") or {}, None, None, assumptions=assumptions)
             base.update({"stage": stage, "confidence": stage.get("confidence", "Low"), "source": stage.get("source")})
         if intent != "supplier":
             _cache_put(intent, cache_params, base)

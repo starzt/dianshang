@@ -15,11 +15,15 @@
   const CONF_LABEL = { High: '高', Medium: '中', Low: '低' };
   const CONF_CLS = { High: 'b-success', Medium: 'b-info', Low: 'b-warning' };
   const GROUP_LABEL = { urgent: '紧急', watch: '关注', healthy: '充足', other: '未分级' };
+  const LIVE_STEP = {
+    pending: ['待执行', 'b-neutral'], running: ['运行中', 'b-info'], completed: ['完成', 'b-success'],
+    failed: ['失败', 'b-danger'], skipped: ['跳过', 'b-neutral'],
+  };
 
   function selNewSession() {
     const st = State.selection;
     st.sid = 'sel-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    st.messages = []; st.result = null; st.parsed = null; st.loading = false; st.expanded = {};
+    st.messages = []; st.result = null; st.parsed = null; st.loading = false; st.expanded = {}; st.progress = null; st._progressSig = null;
     renderSelChat(); renderSelMeta(); renderSelSuggest(); renderSelInputState();
     const ta = $('#sel-input'); if (ta) ta.focus();
   }
@@ -28,7 +32,7 @@
     const view = $('#view'); const tk = token(); const st = State.selection;
     if (!st.sid) st.sid = 'sel-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     if (!st.options) {
-      view.innerHTML = loadingHTML('正在准备选品问答窗口（真实 ERP SKU / 类目 / 报价库）…');
+      view.innerHTML = loadingHTML('正在准备选品问答窗口…');
       try {
         const o = await callAgent('selection', 'options', {});
         st.options = o.data;
@@ -38,8 +42,8 @@
     if (!alive(tk)) return;
     const opts = st.options || {};
     view.innerHTML = `
-      ${pageHead('选品调研 Agent', 'V1.2 意图识别与路由（完整调研 / 单工具查询 / 通用问答）：在问答窗口中输入问题，自动解析关键词、站点、SKU、售价、成本、重量、MOQ、试销与头程，并进入「市场概览 → 趋势分析 → 类目穿透 → 竞品分析 → 评论分析 → 关键词研究 → 利润测算 → 供应商寻源 → 综合评分」九步流程；支持追问补全、参数微调重跑与基于报告的回答。', `
-        <span class="badge b-neutral">${icon('database', 12)}真实 ERP 数据</span>
+      ${pageHead('选品调研 Agent', '输入品类关键词或自然语言问题，自动解析站点、SKU、售价、成本等参数，按九步流程完成选品调研并生成报告；支持追问补全、参数微调重跑与历史报告查看。', `
+        <span class="badge b-neutral">${icon('database', 12)}真实业务数据</span>
         <button class="btn btn-ghost btn-sm" id="sel-history">${icon('file', 14)}调研记录 ${st.history.length ? '(' + st.history.length + ')' : ''}</button>
         <button class="btn btn-ghost btn-sm" id="sel-new">${icon('plus', 14)}新对话</button>`)}
       <div class="sel-workbench">
@@ -47,7 +51,7 @@
           <div class="chat-head">
             <div class="chat-avatar sel-avatar">${icon('compass', 21)}</div>
             <div><div class="chat-title">选品调研问答 <span class="badge b-accent">九步流程</span><span class="badge b-neutral">参数自动解析</span></div>
-              <div class="chat-status" id="sel-status">在线 · 输入问题即进入九步调研（Amazon / Google Trends / ERP）</div></div>
+              <div class="chat-status" id="sel-status">在线 · 输入问题开始选品调研</div></div>
             <div class="chat-head-actions"><span class="tiny faint" id="sel-engine"></span></div>
           </div>
           <div class="chat-scroll" id="sel-chat-scroll"></div>
@@ -62,7 +66,7 @@
         </div>
         <div class="cs-side sel-side">
           <div class="card">
-            <div class="card-head"><div><div class="card-title">${icon('spark', 16)}示例提问</div><div class="card-sub">点击即发送，全部锚定真实 ERP SKU / 报价</div></div></div>
+            <div class="card-head"><div><div class="card-title">${icon('spark', 16)}示例提问</div><div class="card-sub">点击即发送，基于真实商品与报价</div></div></div>
             <div class="card-body"><div class="side-scroll" id="sel-samples"></div></div>
           </div>
           <div class="card">
@@ -141,15 +145,41 @@
     </div></div>`;
   }
 
+  function selLiveStepsHTML(steps) {
+    return (steps || []).map((s, i) => {
+      const sm = LIVE_STEP[s.status] || LIVE_STEP.pending;
+      return `<div class="stage-step live-${esc(s.status || 'pending')}" data-live-step="${esc(s.key || i)}"><span class="stage-step-no">${i + 1}</span><span class="grow">${esc(s.name)}</span>${badge(sm[0], sm[1], s.status === 'running' ? 'refresh' : s.status === 'completed' ? 'check' : s.status === 'failed' ? 'x' : null)}</div>`;
+    }).join('');
+  }
+
+  function selProgressSig(prog) {
+    const steps = (prog && prog.steps) || [];
+    return steps.map((s) => `${s.key}:${s.status}`).join('|') + '|' + (prog && prog.current || '');
+  }
+
+  function updateSelLiveProgress(prog) {
+    const st = State.selection;
+    const steps = (prog.steps && prog.steps.length) ? prog.steps : ((st.options && st.options.steps) || []).map((s, i) => ({ key: s.key, name: s.name, status: 'pending', index: i + 1 }));
+    const cur = document.getElementById('sel-live-current');
+    const box = document.getElementById('sel-live-steps');
+    const currentStep = steps.find((s) => s.status === 'running');
+    if (cur) cur.textContent = currentStep ? `正在执行第 ${currentStep.index || ''} 步：${currentStep.name}…` : '正在执行九步选品调研，阶段状态实时更新…';
+    if (box) box.innerHTML = selLiveStepsHTML(steps);
+  }
+
   function renderSelChat() {
     const sc = $('#sel-chat-scroll'); if (!sc) return;
     const st = State.selection; const opts = st.options || {};
+    const prog = st.progress || {};
+    const liveSteps = (prog.steps && prog.steps.length) ? prog.steps : (opts.steps || []).map((s, i) => ({ key: s.key, name: s.name, status: 'pending', index: i + 1 }));
+    const currentStep = liveSteps.find((s) => s.status === 'running');
+    st._progressSig = selProgressSig({ steps: liveSteps, current: prog.current });
     const loading = st.loading ? `<div class="msg assistant" id="sel-loading"><div class="avatar">${icon('compass', 16)}</div><div class="msg-body">
       <div class="msg-meta"><span>选品调研助手</span><span>·</span><span>执行中</span></div>
-      <div class="bubble"><div class="flex" style="gap:8px;align-items:center"><span class="spinner sm"></span><span>正在解析问题并进入九步选品调研…</span></div></div>
-      <div class="card mt-8" style="max-width:640px"><div class="card-body" style="padding:10px 12px">
-        <div class="tiny muted" style="line-height:1.7">Amazon 搜索（重试/降级）、Google Trends（请求/硬超时 30 秒，可用 TRENDS_TIMEOUT 调整）、ERP 商品/报价/库存实时查询；通常 3-25 秒完成。</div>
-        <div class="stage-steps">${(opts.steps || []).map((s, i) => `<div class="stage-step"><span class="stage-step-no">${i + 1}</span><span>${esc(s.name)}</span></div>`).join('')}</div>
+      <div class="bubble"><div class="flex" style="gap:8px;align-items:center"><span class="spinner sm"></span><span id="sel-live-current">${currentStep ? `正在执行第 ${currentStep.index || ''} 步：${esc(currentStep.name)}…` : '正在执行九步选品调研，阶段状态实时更新…'}</span></div></div>
+      <div class="card mt-8" style="max-width:680px"><div class="card-body" style="padding:10px 12px">
+        <div class="tiny muted" style="line-height:1.7">各阶段执行状态实时更新（运行中 / 完成 / 失败 / 跳过）。</div>
+        <div class="stage-steps live-steps" id="sel-live-steps">${selLiveStepsHTML(liveSteps)}</div>
       </div></div></div></div>` : '';
     sc.innerHTML = (st.messages || []).length ? st.messages.map(selMessageHTML).join('') + loading : selWelcome(opts) + loading;
     sc.scrollTop = sc.scrollHeight;
@@ -202,7 +232,7 @@
 
   function renderSelInputState() {
     const btn = $('#sel-send'); if (btn) btn.disabled = State.selection.loading;
-    const st = $('#sel-status'); if (st) st.textContent = State.selection.loading ? '正在执行九步选品调研…' : '在线 · 输入问题即进入九步调研（Amazon / Google Trends / ERP）';
+    const st = $('#sel-status'); if (st) st.textContent = State.selection.loading ? '正在执行九步选品调研…' : '在线 · 输入问题开始选品调研';
     const eng = $('#sel-engine'); if (eng) eng.textContent = State.selection.result ? '最近报告 ' + (State.selection.result.run_id || '').slice(-8) : '';
   }
 
@@ -210,9 +240,31 @@
     const st = State.selection; text = (text || '').trim();
     if (!text || st.loading) return;
     st.messages.push({ role: 'user', content: text, time: nowHM() });
-    st.loading = true; renderSelChat(); renderSelInputState();
+    st.loading = true;
+    const pid = 'PR' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    st.progress = { progress_id: pid, status: 'running', steps: (st.options && st.options.steps || []).map((x) => ({ ...x, status: 'pending' })) };
+    let pollStopped = false;
+    let pollTimer = null;
+    const pollProgress = async () => {
+      if (pollStopped || !st.loading) return;
+      try {
+        const p = await callAgent('selection', 'progress', { progress_id: pid });
+        if (!pollStopped && st.progress && st.progress.progress_id === pid && p.data) {
+          const nextSig = selProgressSig(p.data);
+          const changed = nextSig !== st._progressSig;
+          st.progress = p.data;
+          if (changed) {
+            st._progressSig = nextSig;
+            updateSelLiveProgress(p.data);
+          }
+        }
+      } catch (e) { /* 忽略单次轮询失败 */ }
+      if (!pollStopped) pollTimer = setTimeout(pollProgress, 350);
+    };
+    pollTimer = setTimeout(pollProgress, 120);
+    renderSelChat(); renderSelInputState();
     try {
-      const res = await callAgent('selection', 'ask', { message: text }, st.sid);
+      const res = await callAgent('selection', 'ask', { message: text, progress_id: pid }, st.sid);
       const d = res.data || {};
       st.messages.push({ role: 'assistant', content: d.reply || res.summary || '', time: nowHM(),
         result: d.stages ? d : null, parsed_params: d.parsed_params, meta: res.meta,
@@ -228,6 +280,7 @@
       st.messages.push({ role: 'assistant', content: '调研请求失败：' + (e.message || '未知错误'), time: nowHM(), error: true });
       toast(e.message || '调研失败', 'error');
     }
+    pollStopped = true; if (pollTimer) clearTimeout(pollTimer); st.progress = null;
     st.loading = false; renderSelChat(); renderSelMeta(); renderSelSuggest(); renderSelInputState();
     const target = document.getElementById('sel-msg-' + (st.messages.length - 1));
     if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -276,12 +329,12 @@
         <td class="num">${x.price == null ? '—' : esc(({ CNY: '¥', USD: '$', GBP: '£', EUR: '€', JPY: '¥' }[x.currency] || '') + Number(x.price).toFixed(2))}</td><td class="num">${x.rating == null ? '—' : x.rating}</td><td class="num">${x.reviews == null ? '—' : num(x.reviews)}</td><td>${esc(x.brand || '—')}</td><td>${badge(x.source === 'amazon' ? 'Amazon' : 'ERP', x.source === 'amazon' ? 'b-info' : 'b-neutral')}</td></tr>`);
       return `<div class="tiny faint" style="margin-bottom:6px">样本来源：${esc(s.source)}${d.amazon_error ? '（Amazon 失败原因：' + esc(String(d.amazon_error).slice(0, 100)) + '）' : ''}</div>${tableHTML(['#', '商品标题', '价格', '评分', '评论数', '品牌', '来源'], rows, '暂无样本')}
         ${d.sample.length > 15 ? `<div class="tiny faint" style="margin-top:6px">仅展示前 15 条，共 ${d.sample.length} 条样本</div>` : ''}
-        <div class="tiny faint" style="margin-top:8px">样本统计：${esc(JSON.stringify(d.stats || {}).slice(0, 260))}…</div>`;
+`;
     }
     if (s.key === 'trend') {
       if (d.fallback || !(d.series || []).length) return `<div class="tiny muted" style="line-height:1.8">Google Trends 数据不可用：${esc(String(d.error || '未返回数据').slice(0, 140))}<br>业务规则：降级为方向「稳定」+ 置信度 Low，趋势得分按中性 55 分计；<b>不应理解为已证实需求稳定</b>。可稍后点击右上角同步按钮重试。</div>`;
       const chart = Charts.lineChart({ labels: d.series.map((p) => String(p.date).slice(2, 7)), series: [{ name: 'Google Trends 月度相对热度', color: '#0f9f6e', values: d.series.map((p) => p.value), area: true }], height: 200, yFormat: (v) => Math.round(v) });
-      return `${chart}<div class="tiny muted" style="margin-top:8px;line-height:1.8">公式：${esc(d.formula || '')}<br>前期均值 ${esc(d.evidence && d.evidence.earlier_avg)} → 近期均值 ${esc(d.evidence && d.evidence.recent_avg)}；时间范围 ${esc(d.timeframe || '12m')}；Google Trends 为相对热度（非搜索量/销售额）。</div>`;
+      return `${chart}<div class="tiny muted" style="margin-top:8px;line-height:1.8">前期均值 ${esc(d.evidence && d.evidence.earlier_avg)} → 近期均值 ${esc(d.evidence && d.evidence.recent_avg)}；时间范围 ${esc(d.timeframe || '12m')}；趋势为相对热度（非搜索量/销售额）。</div>`;
     }
     if (s.key === 'category') {
       const rows = (d.nodes || []).map((n) => `<tr><td style="padding-left:${8 + (n.level - 1) * 16}px"><span class="strong">${n.level > 1 ? '└ ' : ''}${esc(n.name)}</span><div class="cell-sub">${esc(n.path)}</div></td><td class="num">L${n.level}</td><td class="num">${num(n.product_count)}</td><td class="num">${n.avg_price == null ? '—' : yuan(n.avg_price)}</td><td class="num">${n.price_min == null ? '—' : yuan(n.price_min) + ' ~ ' + yuan(n.price_max)}</td></tr>`);
@@ -309,8 +362,12 @@
     }
     if (s.key === 'competitor') {
       const rows = (d.competitors || []).map((c) => `<tr><td style="max-width:340px"><div class="tiny" style="line-height:1.55">${esc(c.title)}</div><div class="cell-sub">${esc(c.id || '')}</div></td><td class="num">${c.price == null ? '—' : esc(({ CNY: '¥', USD: '$' }[c.currency] || '') + Number(c.price).toFixed(2))}</td><td class="num">${c.rating == null ? '—' : c.rating}</td><td class="num">${c.reviews == null ? '—' : num(c.reviews)}</td><td>${esc(c.brand || '—')}</td><td class="num">${c.page_completeness == null ? '—' : c.page_completeness + '%'}</td></tr>`);
+      const priced = (d.competitors || []).filter((c) => c.price != null && isFinite(Number(c.price))).sort((a, b) => Number(b.price) - Number(a.price)).slice(0, 8);
+      const maxP = priced.length ? Math.max(...priced.map((c) => Number(c.price))) : 1;
+      const priceChart = priced.length ? `<div class="sample-cat" style="margin-top:10px">竞品价格分布（前 ${priced.length} 个）</div>${priced.map((c) => `<div class="bar-row" style="margin-top:4px"><span class="tiny" style="width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(c.title || '')}">${esc(c.title || c.id || '—')}</span><div class="bar"><i style="width:${Math.max(3, Number(c.price) / maxP * 100)}%"></i></div><span class="val">${esc(({ CNY: '¥', USD: '$' }[c.currency] || '') + Number(c.price).toFixed(2))}</span></div>`).join('')}` : '';
       return `${tableHTML(['商品', '价格', '评分', '评论数', '品牌', '页面完整度'], rows, '暂无竞品样本')}
-        <div class="tiny faint" style="margin-top:8px">价格统计覆盖 ${d.price ? d.price.count : 0} 个商品；页面完整度 = 搜索结果卡片可获取字段（标题/图片/价格/评分/评论/链接）覆盖率，非详情页评估。</div>`;
+        ${priceChart}
+        <div class="tiny faint" style="margin-top:8px">价格统计覆盖 ${d.price ? d.price.count : 0} 个商品；页面完整度基于搜索结果中可获取的商品信息评估。</div>`;
     }
     if (s.key === 'review') {
       const o = d.rating_overview || {};
@@ -325,6 +382,7 @@
           <div class="stat"><div class="k">采集评论均分</div><div class="v">${o.collected_rating_average == null ? '—' : num(o.collected_rating_average, 2)}</div></div>
           <div class="stat"><div class="k">星级情感分布</div><div class="v">${shares.positive == null ? '—' : num(shares.positive, 1) + '%'} 正面</div><div class="s">${shares.neutral == null ? '—' : num(shares.neutral, 1) + '%'} 中性 · ${shares.negative == null ? '—' : num(shares.negative, 1) + '%'} 负面</div></div>
         </div>
+        ${shares.positive != null ? `<div style="display:flex;align-items:center;gap:14px;margin-top:10px;flex-wrap:wrap"><div style="width:132px;flex-shrink:0">${Charts.donut([{ label: '正面', value: Number(shares.positive || 0), color: '#0f9f6e' }, { label: '中性', value: Number(shares.neutral || 0), color: '#f59e0b' }, { label: '负面', value: Number(shares.negative || 0), color: '#e0403b' }], { size: 132, thickness: 18, centerValue: (shares.positive || 0) + '%', centerLabel: '正面' })}</div><div class="legend-list grow"><div class="legend-row"><i style="background:#0f9f6e"></i><span class="nm">正面</span><b>${num(shares.positive, 1)}%</b></div><div class="legend-row"><i style="background:#f59e0b"></i><span class="nm">中性</span><b>${num(shares.neutral, 1)}%</b></div><div class="legend-row"><i style="background:#e0403b"></i><span class="nm">负面</span><b>${num(shares.negative, 1)}%</b></div></div></div>` : ''}
         ${selling ? `<div class="tiny muted" style="margin-top:10px"><b>好评主题</b> · ${selling}</div>` : ''}
         ${themeRows.length ? `<div style="margin-top:10px"><div class="sample-cat">差评主题与建议</div>${tableHTML(['痛点主题', '命中评论', '可验证的改进方向'], themeRows)}</div>` : ''}
         <div style="margin-top:10px"><div class="sample-cat">采集评论样本</div>${tableHTML(['ASIN', '星级', '标题', '评论正文', '日期'], reviewRows)}</div>`
@@ -344,7 +402,7 @@
           <div class="hl-box"><div class="k">售价</div><div class="v">$${Number(pf.price_usd || 0).toFixed(2)}</div></div>
           <div class="hl-box"><div class="k">总成本（含费用）</div><div class="v">$${Number(pf.total_cost_usd || 0).toFixed(2)}</div><div class="s">≈ ¥${Number(pf.total_cost_cny || 0).toFixed(2)}</div></div>
           <div class="hl-box"><div class="k">单件净利润</div><div class="v">$${Number(pf.net_profit_usd || 0).toFixed(2)}</div><div class="s">净利率 ${(Number(pf.net_margin || 0) * 100).toFixed(1)}% / 目标 ${Math.round(Number(pf.target_margin || 0.25) * 100)}%</div></div>
-          <div class="hl-box"><div class="k">输入条件</div><div class="v" style="font-size:12.4px">售价 $${inputs.price_usd} · 成本 ¥${inputs.cost_cny} · 汇率 ${inputs.fx_rate} · ${inputs.weight_kg}kg</div><div class="s">汇率来源：${esc(inputs.fx_source || 'ERP exchange-rates')}</div></div>
+          <div class="hl-box"><div class="k">输入条件</div><div class="v" style="font-size:12.4px">售价 $${inputs.price_usd} · 成本 ¥${inputs.cost_cny} · 汇率 ${inputs.fx_rate} · ${inputs.weight_kg}kg</div><div class="s">汇率来源：系统汇率表</div></div>
         </div>
         <div class="tiny faint" style="margin-top:8px">${esc(pf.assumptions_note || '')}</div>`;
     }
@@ -442,7 +500,7 @@
         <div class="notice info" style="margin-top:10px">${icon('info', 15)}<div>${esc(r.disclaimer || '')}</div></div>
       </div>
     </div>
-    <div class="section-head"><h2>九步流程明细</h2><span>点击任意阶段标题展开原始数据与计算口径</span></div>
+    <div class="section-head"><h2>九步流程明细</h2><span>点击任意阶段标题查看详细数据与计算说明</span></div>
     <div class="stage-list">${stageCards}</div>
     <div class="card mt-16"><div class="card-body">
       <div class="card-title" style="font-size:14px">${icon('settings', 15)}本次调研的假设与口径</div>
@@ -507,14 +565,20 @@
       ${kpiCard({ label: '商业发票（全量）', value: num(inv.count), small: '张', iconName: 'file', tone: 't-accent', sub: `金额校验差异 ${inv.amount_bad} · 作废/草稿 ${inv.draft_or_void} 张 · 合计 ${wan(inv.amount_total, 1)}` })}
       ${kpiCard({ label: '需关注事项', value: num(s.anomaly_count), small: '项', iconName: 'alert', tone: 't-danger', sub: `高 ${s.high_count} · 中 ${s.medium_count} · 低 ${s.low_count}` })}
     </div>`;
-    const apStatusRows = (ap.completed_with_balance || []).map((x) => `<tr><td class="strong" style="font-family:Consolas,monospace;font-size:11.5px">${esc(x.order_sn)}</td><td>${esc(x.supplier || '—')}</td><td class="num">${yuan(x.balance, 2)}</td><td class="num tiny muted">${yuan(x.paid, 2)} / ${yuan(x.due, 2)}</td><td>${badge(x.evidence === 'verified' ? '已验证' : 'legacy_unverified', x.evidence === 'verified' ? 'b-success' : 'b-warning')}</td></tr>`).join('');
+    const apStatusRows = (ap.completed_with_balance || []).map((x) => `<tr><td class="strong" style="font-family:Consolas,monospace;font-size:11.5px">${esc(x.order_sn)}</td><td>${esc(x.supplier || '—')}</td><td class="num">${yuan(x.balance, 2)}</td><td class="num tiny muted">${yuan(x.paid, 2)} / ${yuan(x.due, 2)}</td><td>${badge(x.evidence === 'verified' ? '已验证' : '历史未验证', x.evidence === 'verified' ? 'b-success' : 'b-warning')}</td></tr>`).join('');
     const arStatusRows = (ar.cny_status || []).map((x) => `<tr><td>${esc(x.status)}</td><td class="num">${num(x.count)}</td><td class="num">${yuan(x.ordered, 2)}</td><td class="num">${yuan(x.paid, 2)}</td><td class="num strong">${yuan(x.balance, 2)}</td></tr>`).join('');
     const arTopRows = (ar.cny_outstanding_top || []).slice(0, 5).map((x) => `<tr><td class="strong" style="font-family:Consolas,monospace;font-size:11.5px">${esc(x.order_sn)}</td><td>${esc(x.status)}</td><td class="num">${yuan(x.due, 2)}</td><td class="num">${yuan(x.paid, 2)}</td><td class="num strong">${yuan(x.balance, 2)}</td></tr>`).join('');
     const typeCards = (s.anomaly_types || []).map((t) => `<div class="stat"><div class="k">${esc(t.label)}</div><div class="v" style="font-size:17px">${t.count} <small>项</small></div><div class="s">涉及金额 ${yuan(t.amount_abs, 2)}</div></div>`).join('');
+    const invStatusLabels = { 'sales/confirmed': '销售·已确认', 'sales/draft': '销售·草稿', 'sales/void': '销售·作废', 'purchase/confirmed': '采购·已确认', 'purchase/draft': '采购·草稿', 'purchase/void': '采购·作废' };
+    const invStatusEntries = Object.entries(inv.by_dir_status || {});
+    const fxRates = fx.rates || [];
+    const fxEvidenceEntries = Object.entries(fx.history_evidence_counts || {});
+    const profitRows = (s.profit_metrics || []).map((m) => Array.isArray(m) ? { label: m[0] || '—', value: m[1] == null ? '—' : m[1], note: m[2] || '' } : { label: String(m.label || '—'), value: m.value == null ? '—' : m.value, note: m.note || '' });
+    const settle = s.sales_settlement_reconcile || data.sales_settlement_reconcile || {};
     const chk = State.finance.checkResult;
     const checkHtml = State.finance.checkError ? `<div class="notice danger" style="margin-top:12px">${icon('alert', 15)}<div>${esc(State.finance.checkError)}</div></div>` : (chk ? checkResultHTML(chk) : '');
     view.innerHTML = `
-      ${pageHead('利润与对账 Agent', '先核口径、再拆要素、最后解释差异：区分订单额/净实收/贡献利润/结算并附扣费范围表；ERP 真实应付账款（全量 1,565 笔）↔ 采购单、应收 CNY（全量 95 笔）与 USD 抽样 300 笔、商业发票 547 张金额校验；仅定位差异与给出建议，不调账、不修改 ERP。', `<span class="badge b-warning">${icon('info', 12)}只读核对 · 不自动调账</span>`)}
+      ${pageHead('利润与对账 Agent', '区分订单额、净实收、贡献利润与结算口径，执行应付/应收/发票/汇率核对，定位差异并给出处理建议；仅只读核对，不自动调账。', `<span class="badge b-warning">${icon('info', 12)}只读核对 · 不自动调账</span>`)}
       ${kpis}
       <div class="notice info mt-16">${icon('info', 16)}<div><b>核对范围：</b>${(data.scope_notes || []).map((x) => esc(x)).join('；')}。</div></div>
       <section class="card mt-16" aria-labelledby="fin-sku-heading">
@@ -530,7 +594,7 @@
         </div>
       </section>
       <div class="card mt-16">
-        <div class="card-head"><div><div class="card-title">${icon('layers', 16)}V1.2 利润桥与扣费范围</div><div class="card-sub">Decimal 定点数计算净销售与贡献利润；任何「利润」附已扣/未扣/未知扣费范围表，缺汇率/成本即停（课堂基准 1000−50−100=850，贡献利润 300）</div></div></div>
+        <div class="card-head"><div><div class="card-title">${icon('layers', 16)}利润桥与扣费范围</div><div class="card-sub">区分净销售与贡献利润并附扣费范围，缺汇率/成本即停止认定</div></div></div>
         <div class="card-body">
           <div class="flex flex-wrap" style="gap:8px;align-items:center">
             <span class="tiny muted">标价</span><input class="input" id="pb-gross" type="number" value="1000" style="width:96px">
@@ -546,6 +610,17 @@
           <div id="pb-result" class="mt-12"></div>
         </div>
       </div>
+      <div class="card mt-16">
+        <div class="card-head"><div><div class="card-title">${icon('search', 17)}单笔核对</div><div class="card-sub">输入销售订单号或采购单号：核对订单 / 应收(应付) / 退货 / 发票 的真实数据勾稽</div></div></div>
+        <div class="card-body" style="padding-top:12px">
+          <div class="flex flex-wrap" style="gap:8px">
+            <input class="input" id="fin-check-input" style="max-width:340px" placeholder="如 CS-DEMO-20261119-001 或 RPL-20261214-drf_eb477970" value="${esc(State.finance.lastQuery || '')}">
+            <button class="btn btn-primary" id="fin-check-btn">${icon('search', 15)}核对</button>
+            <span class="tiny faint">快捷示例：</span>${QUICK_CHECKS.map((q) => `<button class="fchip" data-quick="${q.no}">${esc(q.label)}</button>`).join('')}
+          </div>
+          <div id="fin-check-result">${checkHtml}</div>
+        </div>
+      </div>
       <div class="grid g2 mt-16">
         <div class="card">
           <div class="card-head"><div><div class="card-title">${icon('ledger', 17)}应付账款 ↔ 采购单</div><div class="card-sub">全量 ${num(ap.count)} 笔与采购单逐笔比对（订单号）</div></div><span class="badge ${ap.amount_diff || ap.status_diff || ap.balance_bad ? 'b-danger' : 'b-success'}">${ap.amount_diff + ap.status_diff + ap.balance_bad === 0 ? '金额/状态/勾稽一致' : '存在差异'}</span></div>
@@ -554,7 +629,7 @@
               <div class="stat"><div class="k">应付订单金额</div><div class="v" style="font-size:15px">${wan(ap.ordered, 1)}</div><div class="s">${num(ap.count)} 笔</div></div>
               <div class="stat"><div class="k">已记录付款</div><div class="v" style="font-size:15px">${wan(ap.paid, 1)}</div><div class="s">冲销/退款 ${wan(ap.reversed, 1)}</div></div>
               <div class="stat"><div class="k">应付余额</div><div class="v" style="font-size:15px;color:#c03430">${wan(ap.balance, 1)}</div><div class="s">应付总额 ${wan(ap.due, 1)}</div></div>
-              <div class="stat"><div class="k">凭证完整性</div><div class="v" style="font-size:15px">${num(ap.count - ap.unverified_count)} 已验证</div><div class="s">legacy_unverified ${num(ap.unverified_count)} 笔</div></div>
+              <div class="stat"><div class="k">凭证完整性</div><div class="v" style="font-size:15px">${num(ap.count - ap.unverified_count)} 已验证</div><div class="s">历史未验证 ${num(ap.unverified_count)} 笔</div></div>
             </div>
             <div class="flex flex-wrap" style="margin-top:10px;gap:6px">${badge('金额一致 ' + (ap.count - ap.amount_diff) + '/' + ap.count, 'b-success', 'check')}${badge('状态一致 ' + (ap.count - ap.status_diff) + '/' + ap.count, 'b-success', 'check')}${badge('余额勾稽不符 ' + ap.balance_bad, ap.balance_bad ? 'b-danger' : 'b-success')}${badge('due≠ordered ' + ap.due_mismatch_count, ap.due_mismatch_count ? 'b-warning' : 'b-neutral')}</div>
             <div class="sample-cat" style="margin-top:12px">${icon('alert', 12)} 已完成采购单仍有应付余额（${ap.completed_with_balance_count} 笔 · 合计 ${yuan(ap.completed_with_balance_amount, 2)}）</div>
@@ -578,15 +653,44 @@
           </div>
         </div>
       </div>
-      <div class="card mt-16">
-        <div class="card-head"><div><div class="card-title">${icon('file', 17)}发票 · 汇率 · 利润报表口径</div><div class="card-sub">发票金额与明细一致性、作废/草稿提示；ERP 汇率与逐单汇率证据覆盖抽样</div></div></div>
-        <div class="card-body" style="padding-top:12px">
-          <div class="stat-strip" style="grid-template-columns:repeat(5,minmax(0,1fr))">
-            <div class="stat"><div class="k">发票合计 / 校验差异</div><div class="v" style="font-size:16px">${num(inv.count)} 张 <small>· 差异 ${inv.amount_bad}</small></div><div class="s">合计金额 ${wan(inv.amount_total, 2)}；重复来源单 ${(inv.dup_source || []).length} 组</div></div>
-            <div class="stat"><div class="k">发票状态分布</div><div class="v" style="font-size:13px">${esc(Object.entries(inv.by_dir_status || {}).map(([k, v]) => k.replace('/', '·') + ' ' + v).join('；'))}</div><div class="s">draft/void 共 ${inv.draft_or_void} 张（明细中逐张列为低优先级关注）</div></div>
-            <div class="stat"><div class="k">ERP 生效汇率</div><div class="v" style="font-size:16px">${fx.rates && fx.rates.length ? '1 USD = ' + fx.rates[0].rate + ' CNY' : '—'}</div><div class="s">${fx.rates && fx.rates.length ? '生效日 ' + esc(fx.rates[0].effective_date) + ' · ' + esc(fx.rates[0].reason || '') : '未配置'}</div></div>
-            <div class="stat"><div class="k">逐单汇率证据（抽样）</div><div class="v" style="font-size:16px">${num(fx.history_sample)} <small>条 · 缺失 ${fx.history_missing_rate} 条</small></div><div class="s">共 ${num(fx.history_total)} 条；缺失率 ${fx.history_missing_share}%，贡献利润报表可能缺明细</div></div>
-            <div class="stat"><div class="k">贡献利润报表</div><div class="v" style="font-size:13px">${s.profit_metrics ? esc(s.profit_metrics.map((m) => m[0] + ' ' + m[1]).join('；')) : '未获取'}</div><div class="s">近两月 source_count 仅少数订单有成本明细，利润口径仅作提示</div></div>
+      <div class="card mt-16" id="fin-report-card">
+        <div class="card-head"><div><div class="card-title">${icon('file', 17)}发票 · 汇率 · 利润报表口径</div><div class="card-sub">分别核对商业发票、汇率证据与报表口径，避免指标混在一行</div></div></div>
+        <div class="card-body">
+          <div class="report-grid">
+            <div class="report-panel">
+              <div class="report-panel-head"><span class="report-panel-title">${icon('file', 15)} 商业发票</span><span class="badge b-neutral">${num(inv.count)} 张</span></div>
+              <div class="report-kv-grid">
+                <div class="report-kv"><span>发票总额</span><b>${wan(inv.amount_total, 2)}</b></div>
+                <div class="report-kv"><span>金额校验差异</span><b style="${inv.amount_bad ? 'color:#b3322d' : 'color:#0a7d57'}">${num(inv.amount_bad)} 张</b></div>
+                <div class="report-kv"><span>作废 / 草稿</span><b style="${inv.draft_or_void ? 'color:#b45f06' : ''}">${num(inv.draft_or_void)} 张</b></div>
+                <div class="report-kv"><span>重复来源单</span><b>${num((inv.dup_source || []).length)} 组</b></div>
+              </div>
+              <div class="report-sub">发票状态分布</div>
+              <div class="report-badges">${invStatusEntries.length ? invStatusEntries.map(([k, v]) => badge(`${invStatusLabels[k] || k} ${num(v)}`, k.includes('void') ? 'b-neutral' : k.includes('draft') ? 'b-warning' : 'b-success')).join('') : '<span class="tiny faint">暂无状态数据</span>'}</div>
+              <div class="report-note">${inv.amount_bad ? '存在发票金额与明细合计不一致，请查看关注事项明细。' : '发票金额与明细合计一致；作废/草稿发票不纳入已确认口径。'}</div>
+            </div>
+            <div class="report-panel">
+              <div class="report-panel-head"><span class="report-panel-title">${icon('wallet', 15)} 汇率口径</span><span class="badge ${fx.history_missing_share > 0 ? 'b-warning' : 'b-success'}">抽样缺失 ${num(fx.history_missing_share, 1)}%</span></div>
+              ${fxRates.length ? `<div class="report-highlight">1 ${esc(fxRates[0].base || '')} = ${esc(fxRates[0].rate)} ${esc(fxRates[0].quote || '')}</div><div class="tiny muted">生效日 ${esc(fxRates[0].effective_date || '—')} · ${esc(fxRates[0].reason || '—')}</div>` : '<div class="empty" style="padding:12px">未配置生效汇率</div>'}
+              <div class="report-sub">逐单汇率证据（抽样）</div>
+              <div class="report-kv-grid">
+                <div class="report-kv"><span>抽样 / 全量</span><b>${num(fx.history_sample)} / ${num(fx.history_total)}</b></div>
+                <div class="report-kv"><span>缺失 / 缺失率</span><b style="${fx.history_missing_rate ? 'color:#b45f06' : 'color:#0a7d57'}">${num(fx.history_missing_rate)} / ${num(fx.history_missing_share, 1)}%</b></div>
+              </div>
+              <div class="report-badges">${fxEvidenceEntries.length ? fxEvidenceEntries.map(([k, v]) => badge(`${k} ${num(v)}`, k === 'missing' ? 'b-warning' : 'b-success')).join('') : ''}</div>
+              <div class="report-note">${esc(fx.historical_fx_policy || '历史订单按保存汇率核算；缺失则停止折算')}</div>
+            </div>
+            <div class="report-panel">
+              <div class="report-panel-head"><span class="report-panel-title">${icon('layers', 15)} 利润报表口径</span><span class="badge b-neutral">${profitRows.length} 项指标</span></div>
+              ${profitRows.length ? `<table class="tbl report-mini-tbl"><thead><tr><th>指标</th><th class="num">数值</th><th>口径说明</th></tr></thead><tbody>${profitRows.map((r) => `<tr><td class="strong">${esc(r.label)}</td><td class="num">${esc(r.value)}</td><td class="tiny muted">${esc(r.note || '—')}</td></tr>`).join('')}</tbody></table>` : '<div class="empty" style="padding:12px">未获取利润报表指标</div>'}
+              <div class="report-sub">销售报表 / 结算报表匹配</div>
+              <div class="report-kv-grid">
+                <div class="report-kv"><span>匹配键</span><b>${num(settle.matched_keys || 0)}</b></div>
+                <div class="report-kv"><span>差异数</span><b style="${settle.diff_count ? 'color:#b45f06' : 'color:#0a7d57'}">${num(settle.diff_count || 0)}</b></div>
+                <div class="report-kv"><span>核对状态</span><b>${settle.status === 'ok' ? '已执行' : settle.status === 'unavailable' ? '暂不可用' : esc(settle.status || '—')}</b></div>
+              </div>
+              <div class="report-note">利润报表缺逐单成本或费用明细时，不把缺数据按 0 当作完整利润，仅作口径提示。</div>
+            </div>
           </div>
         </div>
       </div>
@@ -594,17 +698,7 @@
         <div class="card-head"><div><div class="card-title">${icon('alert', 17)}关注事项明细</div><div class="card-sub">按严重度与金额排序；高优先级为金额差异/退款未扣减/无对应应付等；仅提示，不自动调账</div></div><span class="badge b-warning">${(data.anomalies || []).length} 项</span></div>
         <div id="fin-attention" class="card-body" style="padding-top:10px;scroll-margin-top:72px">${financeAttentionHTML()}</div>
       </div>
-      <div class="card mt-16">
-        <div class="card-head"><div><div class="card-title">${icon('search', 17)}单笔核对</div><div class="card-sub">输入销售订单号或采购单号：核对订单 / 应收(应付) / 退货 / 发票 的真实数据勾稽</div></div></div>
-        <div class="card-body" style="padding-top:12px">
-          <div class="flex flex-wrap" style="gap:8px">
-            <input class="input" id="fin-check-input" style="max-width:340px" placeholder="如 CS-DEMO-20261119-001 或 RPL-20261214-drf_eb477970" value="${esc(State.finance.lastQuery || '')}">
-            <button class="btn btn-primary" id="fin-check-btn">${icon('search', 15)}核对</button>
-            <span class="tiny faint">快捷示例：</span>${QUICK_CHECKS.map((q) => `<button class="fchip" data-quick="${q.no}">${esc(q.label)}</button>`).join('')}
-          </div>
-          <div id="fin-check-result">${checkHtml}</div>
-        </div>
-      </div>`;
+`;
     $('#fin-sku-form').addEventListener('submit', runFinanceSkuQuery);
     $('#fin-sku-result').addEventListener('click', paginateFinanceSku);
     const attention = $('#fin-attention');
@@ -801,8 +895,10 @@
 
   function checkResultHTML(c) {
     if (!c) return '';
+    const isLocal = c.source === 'local_db';
     const isAnomaly = c.status_key === 'anomaly';
-    const cls = isAnomaly ? 'warn' : 'success'; const ic = isAnomaly ? 'alert' : 'check';
+    const cls = isAnomaly ? 'warn' : isLocal ? 'info' : 'success'; const ic = isAnomaly ? 'alert' : isLocal ? 'info' : 'check';
+    const statusBadgeCls = isAnomaly ? 'b-warning' : isLocal ? 'b-info' : 'b-success';
     let body = '';
     if (c.kind === 'sales') {
       const o = c.order || {}; const ar = c.ar;
@@ -815,7 +911,7 @@
         </div>
         ${ar ? `<div class="sample-cat" style="margin-top:12px">${icon('ledger', 12)} 应收记录</div><div class="recon-strip">
           <div class="recon-node"><div class="k">应收订单额</div><div class="v" style="font-size:15px">${yuan(ar.ordered_amount, 2)}</div><div class="s">${esc(ar.currency)} · ${esc(ar.order_status)}</div></div>
-          <div class="recon-node"><div class="k">应收金额</div><div class="v" style="font-size:15px">${yuan(ar.due_amount, 2)}</div><div class="s">凭证 ${esc(ar.evidence_status)}</div></div>
+          <div class="recon-node"><div class="k">应收金额</div><div class="v" style="font-size:15px">${yuan(ar.due_amount, 2)}</div><div class="s">凭证 ${ar.evidence_status === 'verified' ? '已验证' : '历史未验证'}</div></div>
           <div class="recon-node"><div class="k">已收 / 冲销</div><div class="v" style="font-size:15px">${yuan(ar.recorded_paid, 2)} / ${yuan(ar.reversed_amount, 2)}</div><div class="s">已收 − 应收 = 余额</div></div>
           <div class="recon-node" style="${Number(ar.balance) > 0 ? 'background:#fff8ec;border-color:#f7e0b8' : ''}"><div class="k">应收余额</div><div class="v" style="font-size:15px">${yuan(ar.balance, 2)}</div><div class="s">${Number(ar.balance) > 0 ? '待回款' : '已结清'}</div></div>
         </div>` : `<div class="notice warn" style="margin-top:10px;padding:8px 11px">${icon('alert', 14)}<div>未查询到该订单的应收记录。</div></div>`}
@@ -833,9 +929,9 @@
           <div class="kv"><div class="k">采购明细</div><div class="v" style="font-size:12.4px;font-weight:600">${items || '—'}</div></div>
           <div class="kv"><div class="k">计划到货 / 已收 / 待收</div><div class="v" style="font-size:13px">${esc(p.planned_arrival || '—')} · ${p.received_qty || 0} / ${p.pending_qty || 0}</div></div>
         </div>
-        ${ap ? `<div class="sample-cat" style="margin-top:12px">${icon('ledger', 12)} 应付记录</div><div class="recon-strip">
+        ${isLocal ? `<div class="notice info" style="margin-top:10px;padding:8px 11px">${icon('database', 14)}<div><b>采购单：</b>审批状态：${esc(p.approval_status || '—')}；回执号：${esc(p.erp_po_no || '—')}。</div></div>` : ap ? `<div class="sample-cat" style="margin-top:12px">${icon('ledger', 12)} 应付记录</div><div class="recon-strip">
           <div class="recon-node"><div class="k">应付订单额</div><div class="v" style="font-size:15px">${yuan(ap.ordered_amount, 2)}</div><div class="s">${esc(ap.currency)} · ${esc(ap.order_status)}</div></div>
-          <div class="recon-node"><div class="k">应付金额</div><div class="v" style="font-size:15px">${ap.due_amount == null ? '—' : yuan(ap.due_amount, 2)}</div><div class="s">凭证 ${esc(ap.evidence_status)}</div></div>
+          <div class="recon-node"><div class="k">应付金额</div><div class="v" style="font-size:15px">${ap.due_amount == null ? '—' : yuan(ap.due_amount, 2)}</div><div class="s">凭证 ${ap.evidence_status === 'verified' ? '已验证' : '历史未验证'}</div></div>
           <div class="recon-node"><div class="k">已付 / 冲销</div><div class="v" style="font-size:15px">${ap.recorded_paid == null ? '—' : yuan(ap.recorded_paid, 2)} / ${yuan(ap.reversed_amount, 2)}</div><div class="s">${ap.balance == null ? '无余额明细' : '余额 = 应付 − 已付'}</div></div>
           <div class="recon-node"><div class="k">应付余额</div><div class="v" style="font-size:15px">${ap.balance == null ? '—' : yuan(ap.balance, 2)}</div><div class="s">${ap.balance && Number(ap.balance) > 0 ? '仍有应付' : '无余额/未提供'}</div></div>
         </div>` : `<div class="notice warn" style="margin-top:10px;padding:8px 11px">${icon('alert', 14)}<div>未查询到该采购单的应付记录。</div></div>`}
@@ -843,7 +939,7 @@
     }
     const issues = (c.anomalies || []).map((a) => `<div class="issue neg">${icon('alert', 14)}<div><b>${esc(a.name)}</b>　${esc(a.detail)}</div></div>`).join('');
     return `<div class="mt-16" style="border-top:1px dashed var(--line);padding-top:14px">
-      <div class="flex between flex-wrap" style="margin-bottom:8px"><div class="flex">${badge(c.status_label, isAnomaly ? 'b-warning' : 'b-success', ic)}<span class="strong" style="font-family:Consolas,monospace">${esc(c.order_no || '')}</span>${badge(c.kind === 'sales' ? '销售订单' : '采购单', 'b-neutral')}</div><span class="tiny faint">${esc(c.summary_text || '')}</span></div>
+      <div class="flex between flex-wrap" style="margin-bottom:8px"><div class="flex">${badge(c.status_label, statusBadgeCls, ic)}<span class="strong" style="font-family:Consolas,monospace">${esc(c.order_no || '')}</span>${badge(c.kind === 'sales' ? '销售订单' : (isLocal ? '采购单（未写入 ERP）' : '采购单'), 'b-neutral')}</div><span class="tiny faint">${esc(c.summary_text || '')}</span></div>
       ${body}
       ${issues ? `<div class="issue-list" style="margin-top:12px">${issues}</div>` : ''}
       <div class="notice ${cls}" style="margin-top:12px">${icon(isAnomaly ? 'alert' : 'check', 15)}<div><b>核对结论：</b>${esc(c.summary_text || '')}${c.suggestion ? `<br><b>建议：</b>${esc(c.suggestion)}` : ''}</div></div>

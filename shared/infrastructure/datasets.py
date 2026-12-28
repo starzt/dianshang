@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import json
+
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -151,8 +153,8 @@ def load_ar_cny(force: bool = False) -> dict:
 
 
 def load_ar_sample(n: int = 300, force: bool = False) -> dict:
-    return _memo(f"ar_sample_{n}", force, lambda: client().paged("/api/v1/accounts-receivable", max_items=n,
-                                                                 ttl=1800, force=force))
+    return _memo(f"ar_sample_{n}", force, lambda: client().paged("/api/v1/accounts-receivable", {"currency": "USD"},
+                                                                 max_items=n, ttl=1800, force=force))
 
 
 def load_invoices(force: bool = False) -> list[dict]:
@@ -252,17 +254,43 @@ def load_ad_report(force: bool = False) -> dict:
     return _memo("ad_report", force, lambda: client().get("/api/v1/ad-report", ttl=1800, force=force))
 
 
-def load_ad_traffic(month: str, force: bool = False) -> dict:
+def load_ad_traffic(month: str, force: bool = False, dimension: str = "keywords",
+                    filters: dict | None = None) -> dict:
+    dim = str(dimension or "keywords").strip() or "keywords"
+    flt = {str(k): v for k, v in (filters or {}).items() if v not in (None, "")}
+    key = f"ad_traffic_{month}" if dim == "keywords" and not flt else         f"ad_traffic_{month}_{dim}_{json.dumps(flt, ensure_ascii=False, sort_keys=True)}"
+
     def _load():
         y, m = int(month[:4]), int(month[5:7])
-        start = date(y, m, 1)
-        end = (date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)) - timedelta(days=1)
-        res = client().paged("/api/v1/ad-traffic", {"date_from": start.isoformat(), "date_to": end.isoformat()},
-                             ttl=1800, force=force)
+        start_date = date(y, m, 1)
+        end_date = (date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)) - timedelta(days=1)
+        params = {"date_from": start_date.isoformat(), "date_to": end_date.isoformat(), "dimension": dim}
+        params.update(flt)
+        res = client().paged("/api/v1/ad-traffic", params, ttl=1800, force=force)
         return {"items": res["items"], "total": res["total"], "complete": res["complete"],
-                "month": month, "date_from": start.isoformat(), "date_to": end.isoformat()}
-    return _memo(f"ad_traffic_{month}", force, _load)
-
+                "month": month, "date_from": start_date.isoformat(), "date_to": end_date.isoformat(),
+                "dimension": dim, "filters": flt}
+    data = dict(_memo(key, force, _load))
+    # 对缓存/新取结果统一补齐维度元数据（不改写 ERP 原始字段）
+    items = []
+    for idx, it in enumerate(data.get("items") or []):
+        row = dict(it) if isinstance(it, dict) else {"value": it}
+        row.setdefault("dimension", dim)
+        grp = row.get("group") if isinstance(row.get("group"), dict) else {}
+        for k in ("business_date", "store_id", "sku", "keyword_text", "search_term", "placement", "match_type"):
+            if row.get(k) is None and grp.get(k) is not None:
+                row[k] = grp.get(k)
+        if dim == "keywords" and row.get("keyword_text") is None and grp.get("keyword_text") is not None:
+            row["keyword_text"] = grp.get("keyword_text")
+        row.setdefault("fact_id", f"{dim}-{row.get('campaign_id')}-{idx}")
+        row.setdefault("lookback_date", row.get("business_date") or data.get("date_from"))
+        items.append(row)
+    data["items"] = items
+    data["missing_contract_fields"] = [f for f in ("business_date", "store_id", "sku")
+                                       if items and all(it.get(f) in (None, "") for it in items)]
+    data.setdefault("dimension", dim)
+    data.setdefault("filters", flt)
+    return data
 
 def ad_months(force: bool = False) -> list[str]:
     """从 ad-report 的 summary 行中提取最近有数据的月份（倒序）。"""
@@ -332,29 +360,20 @@ def find_shipment_by_tracking(tracking_no: str) -> dict | None:
 
 
 def ar_for_order(order_sn: str) -> dict | None:
-    try:
-        res = client().get("/api/v1/accounts-receivable", {"order_sn": order_sn, "limit": 5}, ttl=900)
-        items = res.get("items") or []
-        return items[0] if items else None
-    except ERPError:
-        return None
+    res = client().get("/api/v1/accounts-receivable", {"order_sn": order_sn, "limit": 5}, ttl=900)
+    items = res.get("items") or []
+    return items[0] if items else None
 
 
 def ap_for_order(order_sn: str) -> dict | None:
-    try:
-        res = client().get("/api/v1/accounts-payable", {"order_sn": order_sn, "limit": 5}, ttl=900)
-        items = res.get("items") or []
-        return items[0] if items else None
-    except ERPError:
-        return None
+    res = client().get("/api/v1/accounts-payable", {"order_sn": order_sn, "limit": 5}, ttl=900)
+    items = res.get("items") or []
+    return items[0] if items else None
 
 
 def order_by_sn_for_po(order_sn: str) -> dict | None:
-    try:
-        res = client().get("/api/v1/purchase-orders", {"q": order_sn, "limit": 10}, ttl=900)
-        for it in res.get("items") or []:
-            if str(it.get("order_sn", "")).upper() == order_sn.upper():
-                return it
-    except ERPError:
-        return None
+    res = client().get("/api/v1/purchase-orders", {"q": order_sn, "limit": 10}, ttl=900)
+    for it in res.get("items") or []:
+        if str(it.get("order_sn", "")).upper() == order_sn.upper():
+            return it
     return None

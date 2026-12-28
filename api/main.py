@@ -13,7 +13,7 @@ import time
 import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from api.routes import acceptance as acceptance_routes
 from api.routes import admin as admin_routes
@@ -120,7 +120,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 sid = (query.get("session_id") or [""])[0]
                 if not sid:
                     return self._error(400, "INVALID_PAYLOAD", "缺少 session_id")
-                limit = int((query.get("limit") or ["100"])[0] or 100)
+                try:
+                    limit = int((query.get("limit") or ["100"])[0] or 100)
+                except ValueError:
+                    return self._error(400, "INVALID_PAYLOAD", "limit 必须为整数")
                 return self._json(200, chat_routes.history_payload(sid, limit))
             if path == "/api/acceptance/last":
                 return self._json(200, acceptance_routes.last_payload())
@@ -132,7 +135,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if path == "/data-lab/documents":
                 return self._json(200, datalab_routes.documents_payload(self.headers.get("X-API-Key")))
             if path.startswith("/data-lab/documents/"):
-                name = path[len("/data-lab/documents/"):]
+                name = unquote(path[len("/data-lab/documents/"):])
                 return self._json(200, datalab_routes.document_payload(name, self.headers.get("X-API-Key")))
             if path == "/data-lab/warehouse/tables":
                 return self._json(200, datalab_routes.warehouse_tables_payload(self.headers.get("X-API-Key")))

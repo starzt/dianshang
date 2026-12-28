@@ -117,20 +117,28 @@ class BaseAgent:
         result.meta["guardrail_violations"] = violations
         if not violations:
             return
+
+        def _sync(text: str) -> None:
+            result.data["reply"] = text
+            if "draft_text" in result.data:
+                result.data["draft_text"] = text
+            if result.summary == reply:
+                result.summary = text
+
         # 第一步：去除续写角色前缀 / 重复句后复检
         from shared.common.textutil import sanitize_text
 
         cleaned = sanitize_text(reply, 300)
         remaining = guardrails.check_reply(cleaned)
         if not remaining:
-            result.data["reply"] = cleaned
+            _sync(cleaned)
             result.meta["guardrail_violations"] = []
             result.warnings.append("输出已自动清洗重复句与续写前缀")
             return
         # 第二步：违规无法通过清洗消除 → 使用安全兜底话术
         category = (result.data or {}).get("category", "general")
         fallback = guardrails.safe_fallback(category)
-        result.data["reply"] = fallback
+        _sync(fallback)
         result.meta["guardrail_violations"] = remaining
         result.meta["guardrail_blocked"] = True
         result.warnings.append("检测到越权/虚假执行/敏感信息风险，已拦截并改用安全话术")

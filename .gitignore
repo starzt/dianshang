@@ -18,3 +18,5 @@ data/test_roles_state.db
 data/crawler_cookies/
 
 data/test_p0p1_state.db
+data/supply_chain_state.json
+data/supply_chain_state.json.migrated

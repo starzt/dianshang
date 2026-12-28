@@ -116,6 +116,7 @@ ACTION_PERMISSIONS: dict[tuple[str, str], str] = {
     ("selection", "history"): READ,
     ("selection", "get_run"): READ,
     ("selection", "options"): READ,
+    ("selection", "progress"): READ,
     # 供应链计划
     ("supply_chain", "inventory_overview"): READ,
     ("supply_chain", "replenishment_plan"): READ,
@@ -125,6 +126,7 @@ ACTION_PERMISSIONS: dict[tuple[str, str], str] = {
     ("supply_chain", "run_pipeline"): SUPPLY_RUN,
     ("supply_chain", "approve_order"): SUPPLY_APPROVE,
     ("supply_chain", "pending_approvals"): READ,
+    ("supply_chain", "purchase_orders"): READ,
     ("supply_chain", "resume_run"): SUPPLY_RESUME,
     ("supply_chain", "audit_ledger"): READ,
     ("supply_chain", "policy_versions"): READ,
@@ -159,16 +161,15 @@ ACTION_PERMISSIONS: dict[tuple[str, str], str] = {
     ("advertising", "mode_decision"): READ,
     ("advertising", "experiment"): ADS_EXPERIMENT,
     ("advertising", "approve_experiment"): ADS_APPROVE_L2,
+    ("advertising", "list_experiments"): READ,
     ("advertising", "brand_split"): READ,
     ("advertising", "search_term_review"): READ,
     ("advertising", "data_quality"): READ,
     ("advertising", "refuse_check"): READ,
-    # 销量预测（附加）
-    ("forecast", "forecast"): READ,
 }
 AGENT_LABELS = {
     "customer_service": "客服、退货与合规知识", "selection": "选品调研", "supply_chain": "供应链计划",
-    "finance": "利润与对账", "advertising": "广告与经营", "forecast": "销量预测（附加）",
+    "finance": "利润与对账", "advertising": "广告与经营",
 }
 
 

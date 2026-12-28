@@ -26,7 +26,7 @@
 | `admin` | 管理员 | 平台通用 | `*`（全部） | 配置模型、利润目标、缓存/爬虫参数、默认站点/策略版本等；API Key 仅环境变量只读 |
 | `maintainer` | 维护人员 | 平台通用 | `system.maintain` + `read` | 监控运行、清缓存、查看工具清单、切换默认策略版本、维护爬虫/Trends/模型/工具缓存配置 |
 
-## 2. 动作权限映射（62 个 Agent 动作）
+## 2. 动作权限映射（61 个 Agent 动作）
 
 完整矩阵可通过 `GET /api/roles` 获取（`actions[].roles` 为允许角色列表），前端「用户与角色」页展示并可按 Agent 展开。摘要：
 
@@ -37,7 +37,6 @@
 | `supply_chain` | `inventory_overview` `replenishment_plan` `logistics_coordination` `audit_ledger` `policy_versions` `explain` | `plan_replenishment` `select_supplier` `run_pipeline` → 计划员 / 采购员；`resume_run` → 计划员；`approve_order` → 审批人 |
 | `finance` | `reconcile` `order_check` `profit_bridge` `fx_convert` `multi_sku_margin` `sensitivity` `match_reconcile` `evidence_explain` | `review_confirm` `dispute_evidence` → 财务 |
 | `advertising` | `overview` `strategy` `budget_plan` `funnel` `weighted_aggregate` `group_check` `dimension` `drill_down` `diagnose` `breakeven` `joint_card` `mode_decision` `brand_split` `search_term_review` `data_quality` `refuse_check` | `experiment` → 广告运营；`approve_experiment` → 审批人 |
-| `forecast` | `forecast` | — |
 
 审批人子身份默认 `purchasing_manager`（采购经理）；调用 `supply_chain.approve_order` 时，注册中心会把子身份对应的审批 actor（采购经理 / 财务 / 负责人）注入 `payload.actor`，由供应链控制面审批链校验（例如要求采购经理的审批单，财务子身份会得到 403 `PERMISSION_DENIED`）。
 

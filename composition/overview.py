@@ -11,7 +11,6 @@ from shared.infrastructure import config
 from shared.infrastructure import datasets as ds
 from shared.infrastructure.erp import ERPError
 from contexts.advertising.interface.agent import AdvertisingAgent
-from contexts.forecast.interface.agent import ForecastAgent
 from contexts.supply_chain.domain.classification import GROUP_META, classify_urgency
 from contexts.selection.application import pipeline
 
@@ -26,8 +25,6 @@ AGENT_META = [
      "desc": "应付全量 · 应收 CNY · 发票 · 汇率核对", "kpi_key": "finance"},
     {"id": "advertising", "name": "广告经营", "icon": "megaphone", "route": "advertising",
      "desc": "真实广告花费 · ACOS / ROAS · 预算分配", "kpi_key": "ads"},
-    {"id": "forecast", "name": "销量预测", "icon": "trend", "route": "forecast",
-     "desc": "ERP 真实订单 · 日订单量预测与回测", "kpi_key": "forecast"},
 ]
 
 
@@ -144,16 +141,6 @@ def build_overview() -> dict[str, Any]:
     except ERPError as exc:
         warnings.append(f"广告汇总暂不可用：{exc.message}")
 
-    # ---------------- 销量预测摘要（全店，7 天） ----------------
-    fc_brief: dict[str, Any] = {}
-    try:
-        fc = ForecastAgent().run("forecast", {"product_id": "ALL", "horizon": 7})
-        s = fc.data["summary"]
-        fc_brief = {"summary": {k: s[k] for k in ("forecast_total", "avg_daily", "prev_7d_total", "next_7d_total", "growth_rate", "trend", "mape", "accuracy", "confidence", "weekday_peak", "unit")},
-                    "window": fc.data["window"], "history": fc.data["history"][-21:], "forecast": fc.data["forecast"], "insights": fc.data["insights"][:2]}
-    except (ERPError, Exception) as exc:  # noqa: BLE001
-        warnings.append(f"销量预测暂不可用：{str(exc)[:80]}")
-
     # ---------------- 销售月度（真实 sales-report 月粒度） ----------------
     sales_chart: list[dict] = []
     latest_month = None
@@ -220,8 +207,6 @@ def build_overview() -> dict[str, Any]:
         "dashboard_period": cards.get("period"), "dashboard_generated_at": dash.get("generated_at"),
         "sales_latest_month": latest_month,
         "acceptance": last_acc, "last_research": last_research,
-        "forecast_7d": fc_brief.get("summary"),
-        "data_latest_date": (fc_brief.get("window") or {}).get("date_to") if fc_brief else None,
     }
 
     urgent_repl_rows = [r for r in repl if classify_urgency(r.get("urgency")) == "urgent"]
@@ -271,8 +256,6 @@ def build_overview() -> dict[str, Any]:
                     "tone": "warning" if fin_brief.get("anomaly_count") else "success"},
         "advertising": {"headline": f"全量 ROAS {ad_brief.get('metrics', {}).get('ROAS', {}).get('value', '—')} · 花费 {ad_brief.get('metrics', {}).get('广告花费', {}).get('value', '—')}",
                         "detail": f"ACOS {ad_brief.get('metrics', {}).get('整体 ACOS', {}).get('value', '—')} · 归因销售 {ad_brief.get('metrics', {}).get('广告销售额', {}).get('value', '—')}", "tone": "info"},
-        "forecast": {"headline": (f"未来 7 天预计日均 {fc_brief['summary']['avg_daily']:.1f} 单（{fc_brief['summary']['trend']}）" if fc_brief else "预测数据暂不可用"),
-                     "detail": (f"回测准确度 {fc_brief['summary']['accuracy']}% · 置信度 {fc_brief['summary']['confidence']}" if fc_brief else ""), "tone": "info"},
     }
 
     return {
@@ -283,7 +266,7 @@ def build_overview() -> dict[str, Any]:
         "dashboard_period": cards.get("period"),
         "kpis": kpis, "alerts": alerts, "agents": AGENT_META, "agent_status": agent_status,
         "sales_monthly": sales_chart, "category_inventory": cat_share,
-        "ads_brief": ad_brief, "forecast_brief": fc_brief, "supply_brief": {"group_counts": group_counts, "urgent_skus": repl_urgent,
+        "ads_brief": ad_brief, "supply_brief": {"group_counts": group_counts, "urgent_skus": repl_urgent,
                                                                              "suggested_skus": suggested_skus, "suggested_qty": suggested_qty},
         "finance_brief": fin_brief,
         "warnings": warnings,

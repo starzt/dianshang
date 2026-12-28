@@ -35,6 +35,7 @@ except Exception:  # noqa: BLE001
 MARKETPLACES = {
     "US": "com", "UK": "co.uk", "CA": "ca", "DE": "de", "FR": "fr", "IT": "it", "ES": "es", "JP": "co.jp", "AU": "com.au",
 }
+MARKETPLACE_CURRENCY = {"US": "USD", "UK": "GBP", "DE": "EUR", "JP": "JPY", "CA": "CAD"}
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
@@ -233,12 +234,22 @@ class AmazonSearchCrawler:
                 if price_symbol:
                     price = price_symbol.get_text(strip=True) + price
             # 价格归一化：Amazon 本地化页面可能返回 "CNY213..88" / "$29.99" / "¥1,299.00" 等格式
-            currency = ""
+            default_currency = MARKETPLACE_CURRENCY.get(marketplace, "USD")
+            currency = default_currency
             if price:
                 raw_price = price
-                for token in ("CNY", "USD", "GBP", "EUR", "JPY", "￥", "¥", "$", "£", "€"):
+                for token in ("CNY", "USD", "GBP", "EUR", "JPY", "CAD", "￥", "¥", "$", "£", "€"):
                     if token in raw_price:
-                        currency = {"￥": "CNY", "¥": "CNY", "$": "USD", "£": "GBP", "€": "EUR"}.get(token, token)
+                        if token in ("￥", "¥"):
+                            currency = "JPY" if marketplace == "JP" else "CNY"
+                        elif token == "$":
+                            currency = "CAD" if marketplace == "CA" else "USD"
+                        elif token == "£":
+                            currency = "GBP"
+                        elif token == "€":
+                            currency = "EUR"
+                        else:
+                            currency = token
                         raw_price = raw_price.replace(token, "")
                         break
                 raw_price = raw_price.replace(",", "").replace(" ", "")

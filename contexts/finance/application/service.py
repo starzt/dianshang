@@ -25,6 +25,7 @@ from contexts.finance.domain import profit as profit_mod
 from contexts.finance.infrastructure import repository as ds
 
 AR_SAMPLE_SIZE = 300
+_TOL = Decimal("0.01")
 
 
 def _f(v, default=0.0) -> float:
@@ -36,8 +37,21 @@ def _f(v, default=0.0) -> float:
         return default
 
 
+def _D(v) -> Decimal:
+    """FR-045：金额运算统一 Decimal（无效值不静默当完整金额，按 0 仅用于容错展示）。"""
+    return profit_mod.D(v)
+
+
+def _close(a, b, tol: Decimal = _TOL) -> bool:
+    return abs(_D(a) - _D(b)) <= tol
+
+
+def _fsum(items: list[dict], key: str) -> float:
+    return float(round(sum((_D(x.get(key)) for x in (items or [])), Decimal("0")), 2))
+
+
 def _money(v) -> float:
-    return round(_f(v), 2)
+    return float(round(_D(v), 2))
 
 
 class FinanceService:
@@ -80,9 +94,14 @@ class FinanceService:
             return AgentResult(agent=self.id, action=action, summary=f"多 SKU 合计：{res.get('contribution_rate')}%",
                                data=res, meta={"engine": "decimal-profit"})
         if action == "sensitivity":
-            rows = profit_mod.sensitivity(payload.get("base") or {}, payload.get("delta", 50))
+            base = payload.get("base") or {}
+            if not isinstance(base, dict) or base.get("contribution_profit") in (None, ""):
+                return AgentResult(agent=self.id, action=action, summary="缺少基准贡献利润，停止敏感性分析",
+                                   data={"status": "STOPPED", "stop_reason": "缺少基准贡献利润 contribution_profit",
+                                         "items": []}, meta={"engine": "decimal-profit"})
+            rows = profit_mod.sensitivity(base, payload.get("delta", 50), payload.get("direction", 1))
             return AgentResult(agent=self.id, action=action, summary="单因素敏感性对比（责任动作不同）",
-                               data={"items": rows}, meta={"engine": "decimal-profit"})
+                               data={"status": "ok", "items": rows}, meta={"engine": "decimal-profit"})
         if action == "match_reconcile":
             res = profit_mod.reconcile_matching(payload.get("orders") or [], payload.get("settlements") or [],
                                                 fee_rate_version=payload.get("fee_rate_version"))
@@ -186,7 +205,10 @@ class FinanceService:
         return AgentResult(
             agent=self.id, action="sku_performance", summary=summary,
             data={"sku": sku, "date_from": date_from, "date_to": date_to, "orders": orders,
-                  "order_count": len(orders), "profit": profit},
+                  "order_count": len(orders), "profit": profit,
+                  "missing_order_range": ({"sku": sku, "date_from": date_from, "date_to": date_to,
+                                           "missing_detail_count": profit.get("missing_detail_count")}
+                                          if profit.get("missing_detail_count") else None)},
             evidence=[{"source": "ERP 销售订单", "ref": "/api/v1/sales-orders", "detail": "按下单日期取数并精确匹配商品行 SKU"},
                       {"source": "ERP 利润报表", "ref": "/api/v1/sales-report", "detail": "按 SKU 和日期汇总，含退款与平台费用，未扣广告、头程和管理费"}],
             meta={"engine": "erp-reports"},
@@ -287,13 +309,17 @@ class FinanceService:
             sales_monthly = ds.load_sales_monthly(12)
         except ERPError as exc:
             raise AgentError("DATA_UNAVAILABLE", f"ERP 财务数据暂不可用：{exc.message}", 503)
+        try:
+            local_pos = ds.local_purchase_orders(limit=200)
+        except Exception:  # noqa: BLE001
+            local_pos = []
 
         anomalies: list[dict] = []
         today = config.today().isoformat()
 
-        def add_anomaly(atype: str, label: str, severity: str, ref: str, amount: float, detail: str, suggestion: str, scope: str = "AP"):
+        def add_anomaly(atype: str, label: str, severity: str, ref: str, amount, detail: str, suggestion: str, scope: str = "AP"):
             anomalies.append({"type": atype, "type_label": label, "severity": severity, "ref": ref,
-                              "amount": round(amount, 2), "detail": detail, "suggestion": suggestion, "scope": scope})
+                              "amount": float(round(_D(amount), 2)), "detail": detail, "suggestion": suggestion, "scope": scope})
 
         # ---------------- 应付 vs 采购单（全量） ----------------
         po_by = {p.get("order_sn"): p for p in pos}
@@ -307,16 +333,17 @@ class FinanceService:
             ev = a.get("evidence_status") or "未知"
             evidence_counts[ev] = evidence_counts.get(ev, 0) + 1
             st = a.get("order_status") or "未知"
-            blk = ap_status_summary.setdefault(st, {"status": st, "count": 0, "ordered": 0.0, "due": 0.0, "paid": 0.0, "balance": 0.0, "reversed": 0.0})
+            blk = ap_status_summary.setdefault(st, {"status": st, "count": 0, "ordered": Decimal("0"), "due": Decimal("0"),
+                                                    "paid": Decimal("0"), "balance": Decimal("0"), "reversed": Decimal("0")})
             blk["count"] += 1
-            blk["ordered"] += _f(a.get("ordered_amount")); blk["due"] += _f(a.get("due_amount"))
-            blk["paid"] += _f(a.get("recorded_paid")); blk["balance"] += _f(a.get("balance")); blk["reversed"] += _f(a.get("reversed_amount"))
+            blk["ordered"] += _D(a.get("ordered_amount")); blk["due"] += _D(a.get("due_amount"))
+            blk["paid"] += _D(a.get("recorded_paid")); blk["balance"] += _D(a.get("balance")); blk["reversed"] += _D(a.get("reversed_amount"))
             p = po_by.get(sn)
             if p is None:
                 add_anomaly("ap_missing_po", "应付无对应采购单", "high", sn, _f(a.get("balance")),
                             f"应付账款 {sn} 在采购单接口中不存在", "核对采购单是否已删除或跨账套，确认后补录或冲销")
             else:
-                if abs(_f(a.get("ordered_amount")) - _f(p.get("amount"))) > 0.01:
+                if abs(_D(a.get("ordered_amount")) - _D(p.get("amount"))) > _TOL:
                     ap_amount_diff.append({"order_sn": sn, "ap_amount": _money(a.get("ordered_amount")), "po_amount": _money(p.get("amount"))})
                     add_anomaly("ap_amount_diff", "应付金额与采购单不一致", "high", sn, _f(a.get("ordered_amount")) - _f(p.get("amount")),
                                 f"应付 ordered_amount={a.get('ordered_amount')}，采购单 amount={p.get('amount')}", "以采购单为准核对付款申请与发票金额")
@@ -326,20 +353,20 @@ class FinanceService:
                                 f"应付状态={a.get('order_status')}，采购单状态={p.get('status_text')}", "核对采购单流转状态与应付立账时机")
             has_values = a.get("due_amount") is not None and a.get("recorded_paid") is not None and a.get("balance") is not None
             if has_values:
-                if abs((_f(a.get("due_amount")) - _f(a.get("recorded_paid"))) - _f(a.get("balance"))) > 0.01:
+                if abs((_D(a.get("due_amount")) - _D(a.get("recorded_paid"))) - _D(a.get("balance"))) > _TOL:
                     ap_bal_bad.append({"order_sn": sn, "due": _money(a.get("due_amount")), "paid": _money(a.get("recorded_paid")),
                                        "balance": _money(a.get("balance")), "status": a.get("order_status")})
                     add_anomaly("ap_balance_bad", "应付余额勾稽不符", "high", sn, _f(a.get("balance")) - (_f(a.get("due_amount")) - _f(a.get("recorded_paid"))),
                                 f"due={a.get('due_amount')} − paid={a.get('recorded_paid')} ≠ balance={a.get('balance')}", "核对付款核销明细，确认余额计算口径")
-                if st == "已完成" and _f(a.get("balance")) > 0.01:
+                if st == "已完成" and _D(a.get("balance")) > _TOL:
                     completed_with_balance.append({"order_sn": sn, "supplier": a.get("counterparty"), "balance": _money(a.get("balance")),
                                                    "due": _money(a.get("due_amount")), "paid": _money(a.get("recorded_paid")),
                                                    "evidence": ev})
-                if st in ("已作废", "已驳回") and _f(a.get("balance")) > 0.01:
+                if st in ("已作废", "已驳回") and _D(a.get("balance")) > _TOL:
                     void_with_balance.append({"order_sn": sn, "status": st, "balance": _money(a.get("balance"))})
                     add_anomaly("ap_void_balance", f"{st}采购单仍有应付余额", "high", sn, _f(a.get("balance")),
                                 f"采购单状态为{st}，但应付余额仍为 {a.get('balance')}", "核对应付是否应关闭或冲销")
-                if st not in ("已作废", "已驳回") and abs(_f(a.get("due_amount")) - _f(a.get("ordered_amount"))) > 0.01:
+                if st not in ("已作废", "已驳回") and abs(_D(a.get("due_amount")) - _D(a.get("ordered_amount"))) > _TOL:
                     due_mismatch.append({"order_sn": sn, "ordered": _money(a.get("ordered_amount")), "due": _money(a.get("due_amount")), "status": st})
                     add_anomaly("ap_due_diff", "应付应付额与订单金额不一致", "medium", sn, _f(a.get("due_amount")) - _f(a.get("ordered_amount")),
                                 f"ordered={a.get('ordered_amount')}，due={a.get('due_amount')}（状态 {st}）", "核对应付调整/折让依据")
@@ -358,23 +385,24 @@ class FinanceService:
             st = a.get("order_status") or "未知"
             ev = a.get("evidence_status") or "未知"
             ar_evidence[ev] = ar_evidence.get(ev, 0) + 1
-            blk = ar_cny_status.setdefault(st, {"status": st, "count": 0, "ordered": 0.0, "due": 0.0, "paid": 0.0, "balance": 0.0, "reversed": 0.0})
+            blk = ar_cny_status.setdefault(st, {"status": st, "count": 0, "ordered": Decimal("0"), "due": Decimal("0"),
+                                                "paid": Decimal("0"), "balance": Decimal("0"), "reversed": Decimal("0")})
             blk["count"] += 1
-            blk["ordered"] += _f(a.get("ordered_amount")); blk["due"] += _f(a.get("due_amount")); blk["paid"] += _f(a.get("recorded_paid"))
-            blk["balance"] += _f(a.get("balance")); blk["reversed"] += _f(a.get("reversed_amount"))
-            due, paid, bal, ordered, rev = _f(a.get("due_amount")), _f(a.get("recorded_paid")), _f(a.get("balance")), _f(a.get("ordered_amount")), _f(a.get("reversed_amount"))
-            if abs((due - paid) - bal) > 0.01:
+            blk["ordered"] += _D(a.get("ordered_amount")); blk["due"] += _D(a.get("due_amount")); blk["paid"] += _D(a.get("recorded_paid"))
+            blk["balance"] += _D(a.get("balance")); blk["reversed"] += _D(a.get("reversed_amount"))
+            due, paid, bal, ordered, rev = _D(a.get("due_amount")), _D(a.get("recorded_paid")), _D(a.get("balance")), _D(a.get("ordered_amount")), _D(a.get("reversed_amount"))
+            if abs((due - paid) - bal) > _TOL:
                 ar_bal_bad.append({"order_sn": a.get("order_sn"), "due": _money(due), "paid": _money(paid), "balance": _money(bal), "status": st})
                 add_anomaly("ar_balance_bad", "应收余额勾稽不符", "high", a.get("order_sn") or "", bal - (due - paid),
                             f"due={a.get('due_amount')} − paid={a.get('recorded_paid')} ≠ balance={a.get('balance')}", "核对应收核销明细与余额口径", "AR-CNY")
-            if bal > 0.01:
+            if bal > _TOL:
                 ar_outstanding.append({"order_sn": a.get("order_sn"), "currency": a.get("currency"), "balance": _money(bal), "due": _money(due),
                                        "paid": _money(paid), "status": st})
-            if st == "已取消" and due > 0.01:
+            if st == "已取消" and due > _TOL:
                 ar_cancel_due.append({"order_sn": a.get("order_sn"), "due": _money(due)})
                 add_anomaly("ar_cancel_due", "已取消订单仍有应收", "high", a.get("order_sn") or "", due,
                             f"订单已取消但应收金额仍为 {a.get('due_amount')}", "核对应收回款/冲销处理，避免继续催收", "AR-CNY")
-            if paid > due + 0.01 and due > 0.01:
+            if paid > due + _TOL and due > _TOL:
                 ar_paid_over.append({"order_sn": a.get("order_sn"), "paid": _money(paid), "due": _money(due)})
                 add_anomaly("ar_paid_over", "实收超过应收", "medium", a.get("order_sn") or "", paid - due,
                             f"paid={a.get('recorded_paid')} 大于 due={a.get('due_amount')}", "核对是否预收/重复回款，确认差额归属", "AR-CNY")
@@ -387,20 +415,20 @@ class FinanceService:
         ar_usd_status: dict[str, int] = {}
         ar_usd_evidence: dict[str, int] = {}
         ar_usd_bal_bad = ar_usd_paid_over = ar_usd_outstanding = 0
-        ar_usd_sum = {"ordered": 0.0, "due": 0.0, "paid": 0.0, "balance": 0.0}
+        ar_usd_sum = {"ordered": Decimal("0"), "due": Decimal("0"), "paid": Decimal("0"), "balance": Decimal("0")}
         for a in ar_usd:
             st = a.get("order_status") or "未知"
             ar_usd_status[st] = ar_usd_status.get(st, 0) + 1
             ev = a.get("evidence_status") or "未知"
             ar_usd_evidence[ev] = ar_usd_evidence.get(ev, 0) + 1
-            due, paid, bal = _f(a.get("due_amount")), _f(a.get("recorded_paid")), _f(a.get("balance"))
-            ar_usd_sum["ordered"] += _f(a.get("ordered_amount")); ar_usd_sum["due"] += due
+            due, paid, bal = _D(a.get("due_amount")), _D(a.get("recorded_paid")), _D(a.get("balance"))
+            ar_usd_sum["ordered"] += _D(a.get("ordered_amount")); ar_usd_sum["due"] += due
             ar_usd_sum["paid"] += paid; ar_usd_sum["balance"] += bal
-            if abs((due - paid) - bal) > 0.01:
+            if abs((due - paid) - bal) > _TOL:
                 ar_usd_bal_bad += 1
-            if paid > due + 0.01 and due > 0.01:
+            if paid > due + _TOL and due > _TOL:
                 ar_usd_paid_over += 1
-            if bal > 0.01:
+            if bal > _TOL:
                 ar_usd_outstanding += 1
             if ev != "verified":
                 add_anomaly("ar_usd_evidence", "应收凭证未验证（USD 抽样）", "low", a.get("order_sn") or "", bal,
@@ -416,10 +444,10 @@ class FinanceService:
             inv_dir_status[key] = inv_dir_status.get(key, 0) + 1
             items = inv.get("item_list") or []
             if items:
-                s = round(sum(_f(x.get("amount")) for x in items), 2)
-                if abs(s - _f(inv.get("amount"))) > 0.01:
-                    inv_amt_bad.append({"invoice_no": inv.get("invoice_no"), "amount": _money(inv.get("amount")), "items_sum": s})
-                    add_anomaly("invoice_amount_bad", "发票金额与明细合计不一致", "high", inv.get("invoice_no") or "", _f(inv.get("amount")) - s,
+                s = sum((_D(x.get("amount")) for x in items), Decimal("0"))
+                if abs(s - _D(inv.get("amount"))) > _TOL:
+                    inv_amt_bad.append({"invoice_no": inv.get("invoice_no"), "amount": _money(inv.get("amount")), "items_sum": float(round(s, 2))})
+                    add_anomaly("invoice_amount_bad", "发票金额与明细合计不一致", "high", inv.get("invoice_no") or "", _D(inv.get("amount")) - s,
                                 f"发票金额 {inv.get('amount')}，明细合计 {s}", "核对发票行项目与金额", "发票")
             k2 = (inv.get("source_order_no"), inv.get("direction"))
             inv_seen[k2] = inv_seen.get(k2, 0) + 1
@@ -466,11 +494,11 @@ class FinanceService:
         anomalies.sort(key=lambda x: ({"high": 0, "medium": 1, "low": 2}.get(x["severity"], 3), -abs(x["amount"]), x["ref"]))
         ap_totals = {
             "count": len(ap), "po_count": len(pos), "matched_po": len(ap) - sum(1 for a in ap if a.get("order_sn") not in po_by),
-            "ordered": round(sum(_f(a.get("ordered_amount")) for a in ap), 2),
-            "due": round(sum(_f(a.get("due_amount")) for a in ap), 2),
-            "paid": round(sum(_f(a.get("recorded_paid")) for a in ap), 2),
-            "balance": round(sum(_f(a.get("balance")) for a in ap), 2),
-            "reversed": round(sum(_f(a.get("reversed_amount")) for a in ap), 2),
+            "ordered": _fsum(ap, "ordered_amount"),
+            "due": _fsum(ap, "due_amount"),
+            "paid": _fsum(ap, "recorded_paid"),
+            "balance": _fsum(ap, "balance"),
+            "reversed": _fsum(ap, "reversed_amount"),
             "evidence_counts": evidence_counts, "unverified_count": len(unverified),
             "amount_diff": len(ap_amount_diff), "status_diff": len(ap_status_diff), "balance_bad": len(ap_bal_bad),
             "completed_with_balance": completed_with_balance[:10], "completed_with_balance_count": len(completed_with_balance),
@@ -478,27 +506,67 @@ class FinanceService:
             "void_with_balance": void_with_balance[:5], "due_mismatch": due_mismatch[:10], "due_mismatch_count": len(due_mismatch),
         }
         ar_totals = {
-            "cny_count": len(ar_cny), "cny_ordered": round(sum(_f(a.get("ordered_amount")) for a in ar_cny), 2),
-            "cny_due": round(sum(_f(a.get("due_amount")) for a in ar_cny), 2),
-            "cny_paid": round(sum(_f(a.get("recorded_paid")) for a in ar_cny), 2),
-            "cny_balance": round(sum(_f(a.get("balance")) for a in ar_cny), 2),
-            "cny_reversed": round(sum(_f(a.get("reversed_amount")) for a in ar_cny), 2),
-            "cny_status": list(ar_cny_status.values()), "cny_evidence": ar_evidence,
+            "cny_count": len(ar_cny), "cny_ordered": _fsum(ar_cny, "ordered_amount"),
+            "cny_due": _fsum(ar_cny, "due_amount"),
+            "cny_paid": _fsum(ar_cny, "recorded_paid"),
+            "cny_balance": _fsum(ar_cny, "balance"),
+            "cny_reversed": _fsum(ar_cny, "reversed_amount"),
+            "cny_status": [{**v, "ordered": float(round(v["ordered"], 2)), "due": float(round(v["due"], 2)),
+                            "paid": float(round(v["paid"], 2)), "balance": float(round(v["balance"], 2)),
+                            "reversed": float(round(v["reversed"], 2))} for v in ar_cny_status.values()],
+            "cny_evidence": ar_evidence,
             "cny_balance_bad": len(ar_bal_bad), "cny_outstanding_count": len(ar_outstanding),
             "cny_outstanding_top": sorted(ar_outstanding, key=lambda x: -x["balance"])[:8],
             "cny_cancel_due": ar_cancel_due[:5], "cny_paid_over": ar_paid_over[:5],
             "cny_balance_bad_rows": ar_bal_bad[:10],
             "usd_total": ar_sample_res.get("total"), "usd_sample": len(ar_usd), "usd_status": ar_usd_status,
             "usd_evidence": ar_usd_evidence, "usd_balance_bad": ar_usd_bal_bad, "usd_paid_over": ar_usd_paid_over,
-            "usd_outstanding": ar_usd_outstanding, "usd_sum": {k: round(v, 2) for k, v in ar_usd_sum.items()},
+            "usd_outstanding": ar_usd_outstanding, "usd_sum": {k: float(round(v, 2)) for k, v in ar_usd_sum.items()},
         }
         inv_totals = {"count": len(invoices), "by_dir_status": inv_dir_status, "amount_bad": len(inv_amt_bad),
                       "dup_source": inv_dup[:5], "draft_or_void": len(draft_void),
-                      "amount_total": round(sum(_f(i.get("amount")) for i in invoices), 2)}
+                      "amount_total": _fsum(invoices, "amount")}
+        fx_evidence_counts: dict[str, int] = {}
+        for x in fx_hist_items:
+            ev = str(x.get("evidence_status") or "未知")
+            fx_evidence_counts[ev] = fx_evidence_counts.get(ev, 0) + 1
         fx_summary = {"rates": [{"base": r.get("base_currency"), "quote": r.get("quote_currency"), "rate": _f(r.get("rate")),
                                  "effective_date": r.get("effective_date"), "reason": r.get("reason")} for r in rates],
                       "history_total": fx_hist.get("total"), "history_sample": fx_total_sample,
-                      "history_missing_rate": fx_missing, "history_missing_share": round(fx_missing / fx_total_sample * 100, 1) if fx_total_sample else 0.0}
+                      "history_missing_rate": fx_missing, "history_missing_share": round(fx_missing / fx_total_sample * 100, 1) if fx_total_sample else 0.0,
+                      "history_evidence_counts": fx_evidence_counts,
+                      "historical_fx_policy": "历史订单按 ERP 保存的逐单汇率核算；缺失返回 null/停止折算，不使用当前汇率替代",
+                      "history_sample_rows": [{k: x.get(k) for k in ("order_id", "order_sn", "date", "base_currency", "quote_currency", "rate", "source", "evidence_status")} for x in fx_hist_items[:20]]}
+        # ---------------- 真实报表：日粒度净销售 vs 净结算（按 期间+币种 匹配，FR-048） ----------------
+        sales_settlement = None
+        try:
+            w_from, w_to, _ = ds.recent_window()
+            sales_daily = ds.client().get("/api/v1/sales-report", {"kind": "sales", "granularity": "day",
+                                                                    "date_from": w_from, "date_to": w_to}, ttl=21600)
+            profit_daily = ds.client().get("/api/v1/sales-report", {"kind": "profit", "granularity": "day",
+                                                                     "date_from": w_from, "date_to": w_to}, ttl=21600)
+            sales_rows = ds.parse_sales_rows((sales_daily.get("summary") or {}).get("rows") or [])
+            profit_rows = ds.parse_sales_rows((profit_daily.get("summary") or {}).get("rows") or [])
+            rec_orders, rec_settles = [], []
+            for r in sales_rows:
+                cur = str(r.get("currency") or "").upper()
+                if not cur:
+                    continue
+                rec_orders.append({"order_no": f"DAY-{r['period']}", "transaction_type": "sales_report_day",
+                                   "currency": cur, "period": r["period"], "expected_amount": r["net_sales"],
+                                   "record_id": f"SALES-{r['period']}-{cur}", "sign_semantics": "sales"})
+            for r in profit_rows:
+                cur = str(r.get("currency") or "").upper()
+                if not cur:
+                    continue
+                rec_settles.append({"order_no": f"DAY-{r['period']}", "transaction_type": "sales_report_day",
+                                    "currency": cur, "period": r["period"], "actual_amount": r["net_sales"],
+                                    "record_id": f"PROFIT-{r['period']}-{cur}", "sign_semantics": "sales"})
+            sales_settlement = profit_mod.reconcile_matching(rec_orders, rec_settles, fee_rate_version="ERP_REPORT_CONFIG")
+            sales_settlement["window"] = {"date_from": w_from, "date_to": w_to}
+            sales_settlement["scope"] = "ERP sales-report(kind=sales) 净销售 vs kind=profit 净结算，按日+币种汇总匹配"
+        except ERPError as exc:
+            sales_settlement = {"status": "unavailable", "reason": f"ERP 销售/利润报表暂不可用：{exc.message}", "diffs": [], "diff_count": 0}
         summary = {
             "ap_checked": len(ap), "ar_cny_checked": len(ar_cny), "ar_usd_sampled": len(ar_usd), "invoices_checked": len(invoices),
             "anomaly_count": len(anomalies),
@@ -508,6 +576,10 @@ class FinanceService:
             "anomaly_types": sorted(by_type.values(), key=lambda x: -x["count"]),
             "ap": ap_totals, "ar": ar_totals, "invoices": inv_totals, "fx": fx_summary,
             "sales_recent": sales_recent, "profit_metrics": profit_metrics,
+            "sales_settlement_reconcile": {"diff_count": (sales_settlement or {}).get("diff_count", 0),
+                                           "matched_keys": (sales_settlement or {}).get("matched_keys", 0),
+                                           "status": (sales_settlement or {}).get("status")},
+            "local_purchase_orders": {"count": len(local_pos), "items": local_pos[:20]},
             "as_of": today,
         }
         text = (f"本次核对应付 {len(ap)} 笔（与采购单逐笔比对：金额差异 {len(ap_amount_diff)}、状态差异 {len(ap_status_diff)}、余额勾稽不符 {len(ap_bal_bad)}、"
@@ -515,9 +587,11 @@ class FinanceService:
                 f"共识别 {len(anomalies)} 项需关注事项（高 {summary['high_count']} / 中 {summary['medium_count']} / 低 {summary['low_count']}）。")
         return AgentResult(
             agent=self.id, action="reconcile", summary=text,
-            data={"summary": summary, "anomalies": anomalies,
+            data={"summary": summary, "anomalies": anomalies, "sales_settlement_reconcile": sales_settlement,
+                  "local_purchase_orders": local_pos,
                   "scope_notes": [
                       f"应付账款与采购单：全量 {len(ap)} 笔逐笔核对（采购单 {len(pos)} 张）",
+                      f"系统生成采购单：{len(local_pos)} 张（保存在系统数据库）",
                       f"应收账款 CNY：全量 {len(ar_cny)} 笔核对；USD 共 {ar_sample_res.get('total')} 笔，仅抽样最新 {len(ar_usd)} 笔（接口不支持按日期/状态聚合，全量拉取成本过高）",
                       f"商业发票：全量 {len(invoices)} 张；订单未关联发票（发票为历史批次数据，source_order_no 与近期订单不对应）",
                       f"汇率为 ERP 配置汇率；逐单汇率历史仅抽样 {fx_total_sample} 条检查缺失率",
@@ -526,9 +600,11 @@ class FinanceService:
                       {"source": "ERP 采购单", "ref": "/api/v1/purchase-orders", "detail": f"{len(pos)} 张"},
                       {"source": "ERP 应收账款", "ref": "/api/v1/accounts-receivable", "detail": f"CNY {len(ar_cny)} 笔全量 + USD 抽样 {len(ar_usd)} 笔"},
                       {"source": "ERP 商业发票", "ref": "/api/v1/commercial-invoices", "detail": f"{len(invoices)} 张"},
-                      {"source": "ERP 汇率", "ref": "/api/v1/exchange-rates", "detail": f"{len(rates)} 条生效汇率"}],
+                      {"source": "ERP 汇率", "ref": "/api/v1/exchange-rates", "detail": f"{len(rates)} 条生效汇率"},
+                      {"source": "系统状态库", "ref": "supply_purchase_orders", "detail": f"系统生成采购单 {len(local_pos)} 张（未写入 ERP）"}],
             warnings=["对账结果仅用于定位差异，不自动调账、不修改 ERP 数据；涉及调账需财务人员复核确认",
-                      "USD 应收为抽样核对，抽样结论不代表全量 115 万笔应收的整体异常率"],
+                      "USD 应收为抽样核对，抽样结论不代表全量 115 万笔应收的整体异常率",
+                      "系统生成采购单仅保存在系统数据库，不纳入 ERP 应付对账口径"],
             meta={"engine": "reconciliation", "requires_confirmation": True, "cache": ds.cache_info()},
         )
 
@@ -549,7 +625,62 @@ class FinanceService:
             raise AgentError("DATA_UNAVAILABLE", f"ERP 采购单查询暂不可用：{exc.message}", 503)
         if po:
             return self._po_order_check(order_no, po)
+        try:
+            local_po = ds.local_purchase_order(order_no)
+        except Exception:  # noqa: BLE001
+            local_po = None
+        if local_po:
+            return self._local_purchase_check(order_no, local_po)
         raise AgentError("NOT_FOUND", f"未在销售订单或采购单中找到：{order_no}", 404)
+
+    def _local_purchase_check(self, order_no: str, lp: dict) -> AgentResult:
+        po_id = str(lp.get("po_id") or order_no)
+        receipt = lp.get("erp_receipt") if isinstance(lp.get("erp_receipt"), dict) else {}
+        approval_status = str(lp.get("approval_status") or "")
+        po_status = str(lp.get("status") or "")
+        status_map = {"PENDING_APPROVAL": "待审批", "confirmed": "已确认", "rejected": "已驳回",
+                      "failed": "失败", "DENIED": "已拒绝"}
+        status_text = status_map.get(po_status, po_status or "—")
+        approval_map = {"PENDING": "待审批", "APPROVED": "已批准", "EXECUTED": "已执行", "REJECTED": "已驳回", "DRAFT": "草稿"}
+        amount = _D(lp.get("total"))
+        checks: list[dict] = []
+        anomalies: list[dict] = []
+
+        def chk(name: str, passed: bool, detail: str, severity: str = "medium"):
+            checks.append({"name": name, "passed": bool(passed), "detail": detail})
+            if not passed:
+                anomalies.append({"name": name, "severity": severity, "detail": detail})
+
+        chk("采购单记录存在", bool(lp.get("po_id")), f"系统状态库记录 {po_id}（运行 {lp.get('run_id') or '—'}）", "high")
+        chk("审批已完成", approval_status == "EXECUTED",
+            f"审批状态={approval_map.get(approval_status, approval_status or '—')}（approval_id={lp.get('approval_id') or '—'}）", "medium")
+        chk("回执已生成", bool(receipt.get("po_no")) and receipt.get("status") == "confirmed",
+            f"回执号={receipt.get('po_no') or '—'}，状态={receipt.get('status') or '—'}", "medium")
+        checks.append({"name": "ERP 应付记录", "passed": True,
+                       "detail": "采购单保存在系统数据库"})
+        items = [{"sku": lp.get("sku_key"), "product_name": lp.get("sku_key"), "quantity": lp.get("qty"),
+                  "price": _money(lp.get("unit_price")), "amount": _money(amount)}]
+        result = {
+            "order_no": po_id, "kind": "purchase", "source": "local_db", "is_local": True,
+            "status_key": "local", "status_label": "采购单（未写入 ERP）",
+            "po": {"order_sn": po_id, "status_text": status_text, "supplier_name": lp.get("supplier_name") or lp.get("supplier_id") or "—",
+                   "amount": _money(amount), "purchase_currency": lp.get("currency") or "CNY",
+                   "order_time": lp.get("created_at"), "planned_arrival": (lp.get("arrival") or {}).get("eta") if isinstance(lp.get("arrival"), dict) else None,
+                   "received_qty": 0, "pending_qty": lp.get("qty"), "warehouse_name": "采购单草稿",
+                   "erp_po_no": lp.get("erp_po_no") or "", "approval_status": approval_map.get(approval_status, approval_status or "—"),
+                   "items": items},
+            "ap": None, "checks": checks, "anomalies": anomalies, "local_purchase": lp,
+            "summary_text": (f"采购单 {po_id} 保存在系统数据库，当前状态「{status_text}」，审批状态「{approval_map.get(approval_status, approval_status or '—')}」；"
+                             f"回执号：{receipt.get('po_no') or '—'}。"),
+            "suggestion": "如需进入 ERP 应付对账，需要将采购单真实写入 ERP 并完成应付入账。",
+        }
+        return AgentResult(
+            agent=self.id, action="order_check", summary=result["summary_text"], data=result,
+            evidence=[{"source": "系统状态库", "ref": po_id, "detail": f"{status_text}，金额 {amount:.2f} {lp.get('currency') or 'CNY'}"},
+                      {"source": "供应链计划运行", "ref": lp.get("run_id") or "—", "detail": f"审批 {lp.get('approval_status') or '—'}"}],
+            warnings=[],
+            meta={"engine": "reconciliation", "source": "local_db"},
+        )
 
     def _sales_order_check(self, order_no: str, order: dict) -> AgentResult:
         order_sn = order.get("order_sn") or order_no
@@ -559,10 +690,10 @@ class FinanceService:
             invoices = [i for i in ds.load_invoices() if i.get("source_order_no") == order_sn and i.get("direction") == "sales"]
         except ERPError as exc:
             raise AgentError("DATA_UNAVAILABLE", f"ERP 对账数据查询暂不可用：{exc.message}", 503)
-        amount = _f(order.get("amount"))
+        amount = _D(order.get("amount"))
         currency = order.get("currency") or ""
         item_list = order.get("item_list") or []
-        items_total = round(sum(_f(i.get("quantity")) * _f(i.get("unit_price")) for i in item_list), 2)
+        items_total = sum((_D(i.get("quantity")) * _D(i.get("unit_price")) for i in item_list), Decimal("0"))
         checks: list[dict] = []
         anomalies: list[dict] = []
 
@@ -571,37 +702,51 @@ class FinanceService:
             if not passed:
                 anomalies.append({"name": name, "severity": severity, "detail": detail})
 
-        chk("订单金额与商品明细合计一致", abs(amount - items_total) <= 0.01, f"订单金额 {amount:.2f} {currency}，明细数量×单价合计 {items_total:.2f} {currency}", "high")
+        chk("订单金额与商品明细合计一致", abs(amount - items_total) <= _TOL,
+            f"订单金额 {amount:.2f} {currency}，明细数量×单价合计 {items_total:.2f} {currency}", "high")
 
         ar_info = None
         refunded_returns = [r for r in returns if (r.get("state") or "") == "refunded"]
-        refund_total = round(sum(_f(r.get("refund_amount")) for r in refunded_returns), 2)
+        refund_total = sum((_D(r.get("refund_amount")) for r in refunded_returns), Decimal("0"))
         if ar:
             ar_info = {"order_sn": ar.get("order_sn"), "currency": ar.get("currency"), "ordered_amount": _money(ar.get("ordered_amount")),
                        "due_amount": _money(ar.get("due_amount")), "recorded_paid": _money(ar.get("recorded_paid")),
                        "reversed_amount": _money(ar.get("reversed_amount")), "balance": _money(ar.get("balance")),
                        "evidence_status": ar.get("evidence_status"), "order_status": ar.get("order_status")}
-            chk("应收订单金额与销售订单一致", abs(_f(ar.get("ordered_amount")) - amount) <= 0.01 and (ar.get("currency") or "") == currency,
+            chk("应收订单金额与销售订单一致",
+                abs(_D(ar.get("ordered_amount")) - amount) <= _TOL and (ar.get("currency") or "") == currency,
                 f"应收 ordered_amount={ar.get('ordered_amount')} {ar.get('currency')}，订单金额={amount:.2f} {currency}", "high")
-            due, paid, bal = _f(ar.get("due_amount")), _f(ar.get("recorded_paid")), _f(ar.get("balance"))
-            chk("应收余额勾稽（balance = due − paid）", abs((due - paid) - bal) <= 0.01, f"due={due:.2f}，paid={paid:.2f}，balance={bal:.2f}")
-            chk("已收金额不超过应收", paid <= due + 0.01, f"paid={paid:.2f}，due={due:.2f}")
+            due, paid, bal = _D(ar.get("due_amount")), _D(ar.get("recorded_paid")), _D(ar.get("balance"))
+            chk("应收余额勾稽（balance = due − paid）", abs((due - paid) - bal) <= _TOL,
+                f"due={due:.2f}，paid={paid:.2f}，balance={bal:.2f}")
+            chk("已收金额不超过应收", paid <= due + _TOL, f"paid={paid:.2f}，due={due:.2f}")
             if (ar.get("evidence_status") or "") != "verified":
                 chk("应收凭证已验证", False, f"evidence_status={ar.get('evidence_status')}", "low")
-            chk("应收冲减与已退款退货金额一致", abs(_f(ar.get("reversed_amount")) - refund_total) <= 0.01,
+            chk("应收冲减与已退款退货金额一致", abs(_D(ar.get("reversed_amount")) - refund_total) <= _TOL,
                 f"应收 reversed_amount={ar.get('reversed_amount')}，已完成退款退货合计 {refund_total:.2f} {currency}")
             chk("应收状态与订单状态一致", (ar.get("order_status") or "") == (order.get("status_text") or ""),
                 f"应收状态={ar.get('order_status')}，订单状态={order.get('status_text')}")
         else:
             chk("存在对应应收记录", False, "未查询到该订单的应收记录", "medium")
 
-        # 退款状态一致性
         refund_status = order.get("refund_status") or ""
         if refunded_returns and refund_total > 0 and refund_status not in ("已退款", "部分退款"):
             chk("退款状态与退货单一致", False,
                 f"存在已完成退款退货 {refund_total:.2f} {currency}，但订单 refund_status=「{refund_status or '空'}」", "medium")
         else:
-            chk("退款状态与退货单一致", True, f"订单 refund_status=「{refund_status or '空'}」，已完成退款退货合计 {refund_total:.2f} {currency}")
+            chk("退款状态与退货单一致", True,
+                f"订单 refund_status=「{refund_status or '空'}」，已完成退款退货合计 {refund_total:.2f} {currency}")
+
+        historical_fx = None
+        try:
+            hist_rows = ds.load_exchange_history_sample(100)
+            rows_x = hist_rows.get("items") if isinstance(hist_rows, dict) else hist_rows
+            historical_fx = next((x for x in (rows_x or []) if str(x.get("order_sn") or "") == order_sn), None)
+        except ERPError:
+            historical_fx = None
+        warnings = []
+        if historical_fx is not None and not historical_fx.get("rate"):
+            warnings.append(f"历史订单 {order_sn} 保存汇率缺失（evidence_status={historical_fx.get('evidence_status')}），不做汇率折算、不使用当前汇率替代")
 
         inv_info = [{"invoice_no": i.get("invoice_no"), "amount": _money(i.get("amount")), "status": i.get("status"),
                      "currency": i.get("currency")} for i in invoices]
@@ -624,13 +769,14 @@ class FinanceService:
                          "currency": r.get("currency"), "reason": r.get("reason"), "created_at": r.get("created_at"),
                          "refunded_at": r.get("refunded_at"), "received_at": r.get("received_at")} for r in returns],
             "invoices": inv_info, "checks": checks, "anomalies": anomalies,
+            "historical_fx": historical_fx,
             "summary_text": (f"订单 {order_sn}（{order.get('status_text')}，{amount:.2f} {currency}）与应收、退货三方核对："
                              f"{'发现 ' + str(len(anomalies)) + ' 项差异' if anomalies else '一致'}；"
                              f"已完成退款退货 {refund_total:.2f} {currency}，应收冲减 {(_money(ar.get('reversed_amount')) if ar else 0):.2f}。"),
             "suggestion": "存在差异时请按应收账款明细与退货单人工复核；如需调账，由财务在 ERP 中按流程处理。" if anomalies else "无需处理。",
         }
         return AgentResult(
-            agent=self.id, action="order_check", summary=result["summary_text"], data=result,
+            agent=self.id, action="order_check", summary=result["summary_text"], data=result, warnings=warnings,
             evidence=[{"source": "ERP 销售订单", "ref": order_sn, "detail": f"{order.get('status_text')}，{amount:.2f} {currency}"},
                       {"source": "ERP 应收", "ref": order_sn, "detail": "有应收记录" if ar else "无应收记录"},
                       {"source": "ERP 退货单", "ref": f"order_id={order.get('id')}", "detail": f"{len(returns)} 条退货记录"}],
@@ -639,8 +785,11 @@ class FinanceService:
 
     def _po_order_check(self, order_no: str, po: dict) -> AgentResult:
         sn = po.get("order_sn") or order_no
-        ap = ds.ap_for_order(sn)
-        amount = _f(po.get("amount"))
+        try:
+            ap = ds.ap_for_order(sn)
+        except ERPError as exc:
+            raise AgentError("DATA_UNAVAILABLE", f"ERP 应付账款查询暂不可用：{exc.message}", 503)
+        amount = _D(po.get("amount"))
         items = po.get("item_list") or []
         checks: list[dict] = []
         anomalies: list[dict] = []
@@ -656,15 +805,15 @@ class FinanceService:
                        "due_amount": _money(ap.get("due_amount")), "recorded_paid": _money(ap.get("recorded_paid")),
                        "reversed_amount": _money(ap.get("reversed_amount")), "balance": _money(ap.get("balance")),
                        "evidence_status": ap.get("evidence_status"), "order_status": ap.get("order_status")}
-            chk("应付金额与采购单金额一致", abs(_f(ap.get("ordered_amount")) - amount) <= 0.01,
+            chk("应付金额与采购单金额一致", abs(_D(ap.get("ordered_amount")) - amount) <= _TOL,
                 f"应付 ordered_amount={ap.get('ordered_amount')}，采购单 amount={amount:.2f}", "high")
             chk("应付状态与采购单状态一致", (ap.get("order_status") or "") == (po.get("status_text") or ""),
                 f"应付状态={ap.get('order_status')}，采购单状态={po.get('status_text')}")
             if ap.get("due_amount") is not None and ap.get("recorded_paid") is not None and ap.get("balance") is not None:
-                chk("应付余额勾稽（balance = due − paid）",
-                    abs((_f(ap.get("due_amount")) - _f(ap.get("recorded_paid"))) - _f(ap.get("balance"))) <= 0.01,
+                due_d, paid_d, bal_d = _D(ap.get("due_amount")), _D(ap.get("recorded_paid")), _D(ap.get("balance"))
+                chk("应付余额勾稽（balance = due − paid）", abs((due_d - paid_d) - bal_d) <= _TOL,
                     f"due={ap.get('due_amount')}，paid={ap.get('recorded_paid')}，balance={ap.get('balance')}")
-                if (po.get("status_text") or "") == "已完成" and _f(ap.get("balance")) > 0.01:
+                if (po.get("status_text") or "") == "已完成" and bal_d > _TOL:
                     chk("已完成采购单无剩余应付余额", False, f"采购单已完成但应付余额仍为 {ap.get('balance')}", "high")
             else:
                 checks.append({"name": "应付明细完整性", "passed": False,
@@ -675,9 +824,10 @@ class FinanceService:
                 chk("应付凭证已验证", False, f"evidence_status={ap.get('evidence_status')}", "low")
         else:
             chk("存在对应应付记录", False, "未查询到该采购单的应付记录", "medium")
-        items_total = round(sum(_f(i.get("amount")) for i in items), 2)
+        items_total = sum((_D(i.get("amount")) for i in items), Decimal("0"))
         if items:
-            chk("采购单金额与明细合计一致", abs(items_total - amount) <= 0.01, f"采购单金额 {amount:.2f}，明细合计 {items_total:.2f}", "high")
+            chk("采购单金额与明细合计一致", abs(items_total - amount) <= _TOL,
+                f"采购单金额 {amount:.2f}，明细合计 {items_total:.2f}", "high")
         status_key = "anomaly" if anomalies else "consistent"
         result = {
             "order_no": sn, "kind": "purchase", "status_key": status_key,

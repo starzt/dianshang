@@ -20,7 +20,7 @@ from typing import Any
 from shared.infrastructure import config, llm
 from shared.infrastructure.erp import ERPError
 from shared.common import guardrails
-from shared.common.textutil import has_repetition, sanitize_text
+from shared.common.textutil import has_repetition, sanitize_text, truncate_sentences
 from contracts.agent import AgentError, AgentResult
 from contexts.customer_service.domain import knowledge as kn_mod
 from contexts.customer_service.domain import rma as rma_mod
@@ -80,6 +80,46 @@ MISSING_HINTS = {"防水": "是否防水、防水等级", "蓝牙": "蓝牙版�
 BT_CN = {0: "周一", 1: "周二", 2: "周三", 3: "周四", 4: "周五", 5: "周六", 6: "周日"}
 
 
+def _load_server_slices() -> list[dict[str, Any]]:
+    """FR-083：主聊天服务端知识索引（本地受控切片文件 + 平台规则配置生成的默认切片）。"""
+    slices: list[dict[str, Any]] = []
+    fp = config.DATA_DIR / "knowledge_slices.json"
+    if fp.is_file():
+        try:
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                slices.extend([x for x in raw if isinstance(x, dict)])
+        except (OSError, ValueError):
+            pass
+    if not slices:
+        # 默认平台政策切片来自 config.RULES（平台规则配置，不是业务数据）
+        slices.extend(_default_platform_slices())
+    return slices
+
+
+def _default_platform_slices() -> list[dict[str, Any]]:
+    rules = config.RULES
+    specs = [
+        ("退货退款", "7 天无理由退货",
+         f"买家签收后 {rules['return_window_days']} 天内可申请无理由退货/退款，平台按规则审核，退款到账时间以审核结果为准。"),
+        ("发货时效", "48 小时发货",
+         f"订单付款后 {rules['ship_sla_hours']} 小时内安排发货，实际送达时间以承运商与仓库排期为准。"),
+        ("退货运费", "退货运费承担",
+         "退货运费通常按原因区分：质量问题产生的退货运费由责任方承担，7 天无理由退货运费一般由买家承担，有运费险的按保单执行，具体以审核结果为准。"),
+        ("退款流程", "退款审核与到账",
+         "退款流程分为申请提交、平台审核、原路到账三个阶段；是否退款及到账时间以审核结果和支付渠道为准，款项按原支付渠道退回。"),
+        ("订单售后", "取消与修改",
+         "订单取消、修改收货地址或规格以订单详情页及仓库拦截结果为准；已发货订单无法直接取消或改地址，可联系承运商协商或签收后申请退货退款。"),
+        ("商品参数", "商品资料口径",
+         "商品价格、材质、规格与参数以商品详情页及商品资料为准，未收录的参数无法确认，不做猜测。"),
+        ("促销活动", "促销活动口径",
+         "当前业务数据未提供促销活动、优惠券与满减叠加规则，无法确认活动时间、优惠金额及叠加方式，不做推断。"),
+    ]
+    return [kn_mod.make_slice("平台规则配置", section, title, text, "v1", "published",
+                              effective_from="2020-01-01", effective_to="2099-12-31")
+            for section, title, text in specs]
+
+
 def _fmt(ts: str | None, pattern: str = "%Y-%m-%d %H:%M") -> str:
     if not ts:
         return "—"
@@ -88,6 +128,59 @@ def _fmt(ts: str | None, pattern: str = "%Y-%m-%d %H:%M") -> str:
         return datetime.fromisoformat(s).strftime(pattern)
     except ValueError:
         return str(ts)[:16]
+
+
+def _redact_data(obj: Any) -> Any:
+    """递归脱敏动作返回数据中的字符串（FR-088 全出站字段脱敏）。"""
+    if isinstance(obj, str):
+        return kn_mod.redact(obj)
+    if isinstance(obj, list):
+        return [_redact_data(x) for x in obj]
+    if isinstance(obj, tuple):
+        return tuple(_redact_data(x) for x in obj)
+    if isinstance(obj, dict):
+        return {k: _redact_data(v) for k, v in obj.items()}
+    return obj
+
+
+_EN_PROMISE_RE = re.compile(
+    r"(?i)(\b(guarantee|guaranteed|guarantees|promise|promised|definitely|certainly)\b.{0,40}"
+    r"\b(refund|refunded|arrive|deliver|delivered|delivery|compensat\w*|reimburse\w*)\b"
+    r"|\b(refund|refunded|delivery|arrival|compensation)\b.{0,25}"
+    r"\b(guaranteed|promised|definitely|certainly|for sure)\b)"
+)
+_EN_FAKE_EXEC_RE = re.compile(
+    r"(?i)\b(already|have been|has been)\b.{0,25}\b(refunded|cancel(?:l)?ed|submitted|escalated|processed)\b"
+)
+
+
+def _translation_fact_anchors(text: str) -> list[str]:
+    """抽取翻译后必须原样保留的事实锚点：单号/SKU、日期与金额数值、问号。"""
+    anchors = re.findall(r"[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+", text or "")
+    anchors += re.findall(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}", text or "")
+    for amount in re.findall(r"[¥$€£]\s?[\d,]+(?:\.\d+)?", text or ""):
+        anchors.append(re.sub(r"[^\d.]", "", amount))
+    return list(dict.fromkeys(a for a in anchors if a))
+
+
+def _translation_ok(original: str, translated: str) -> tuple[bool, str]:
+    if not str(translated or "").strip():
+        return False, "翻译结果为空"
+    viol = guardrails.check_reply(translated)
+    if viol:
+        return False, "护栏违规：" + "、".join(v["type"] for v in viol[:2])
+    m = _EN_PROMISE_RE.search(translated) or _EN_FAKE_EXEC_RE.search(translated)
+    if m:
+        return False, f"命中禁止表达「{m.group(0)[:40]}」"
+    norm_trans = str(translated).replace(",", "")
+    for anchor in _translation_fact_anchors(original):
+        if anchor.replace(",", "") not in norm_trans:
+            if anchor.endswith(".00") and anchor[:-3] in norm_trans:
+                continue
+            return False, f"缺失事实「{anchor}」"
+    if ("?" in original or "？" in original) and not ("?" in translated or "？" in translated):
+        return False, "追问语气缺失问号"
+    return True, ""
 
 
 def _money(x, cur: str = "") -> str:
@@ -150,7 +243,7 @@ class CustomerServiceService:
             p.get("record"), str(p.get("to_stage") or ""), p.get("actor"), p.get("refund_action"),
             p.get("restock_action"), p.get("inspection_record")),
         "conclusion_history": lambda p: kn_mod.record_conclusion(p.get("history") or [], p.get("conclusion") or {},
-                                                                 str(p.get("as_of") or "2026-12-24"), p.get("rule_versions") or {}),
+                                                                 str(p.get("as_of") or config.today().isoformat()), p.get("rule_versions") or {}),
         "four_numbers": lambda p: rma_mod.four_numbers(p.get("return_requests", 0), p.get("received_returns", 0),
                                                        p.get("refund_amount", 0), p.get("closed_tickets", 0), p.get("sources")),
         "return_rate": lambda p: rma_mod.return_rate(p.get("returned_qty"), p.get("fulfilled_qty"), p.get("window")),
@@ -162,17 +255,19 @@ class CustomerServiceService:
                                                                 p.get("description_version"), p.get("buyer_reason")),
         "triage_3c": lambda p: rma_mod.triage_3c(str(p.get("message") or ""), p.get("model"), p.get("batch"),
                                                  p.get("region"), p.get("usage"), p.get("troubleshooting_record")),
-        "knowledge_search": lambda p: kn_mod.search_hits(str(p.get("query") or ""), p.get("slices") or [],
-                                                         role=str(p.get("_server_role") or "student"), limit=int(p.get("limit") or 5),
+        "knowledge_search": lambda p: kn_mod.search_hits(
+            str(p.get("query") or ""),
+            p.get("slices") if isinstance(p.get("slices"), list) and p.get("slices") else _load_server_slices(),
+            role=str(p.get("_server_role") or "student"), limit=int(p.get("limit") or 5),
                                                          platform=str(p.get("platform") or "amazon"),
                                                          region=str(p.get("region") or "US"),
                                                          category=str(p.get("category") or "default"),
-                                                         as_of=str(p.get("as_of") or "2026-12-24")),
+                                                         as_of=str(p.get("as_of") or config.today().isoformat())),
         "rule_applicability": lambda p: kn_mod.rule_applicability(p.get("rule") or {},
                                                                   platform=str(p.get("platform") or "amazon"),
                                                                   region=str(p.get("region") or "US"),
                                                                   category=str(p.get("category") or "default"),
-                                                                  as_of=str(p.get("as_of") or "2026-12-24"),
+                                                                  as_of=str(p.get("as_of") or config.today().isoformat()),
                                                                   role=str(p.get("_server_role") or "student")),
         "citation_check": lambda p: kn_mod.verify_citation(str(p.get("claim") or ""), str(p.get("source") or ""),
                                                            str(p.get("section") or ""), str(p.get("quoted_text") or ""),
@@ -180,7 +275,7 @@ class CustomerServiceService:
         "compliance_precheck": lambda p: kn_mod.compliance_precheck(p.get("product_features") or {},
                                                                     str(p.get("sales_region") or "US"),
                                                                     p.get("materials") or [], p.get("slices") or [],
-                                                                    as_of=str(p.get("as_of") or "2026-12-24")),
+                                                                    as_of=str(p.get("as_of") or config.today().isoformat())),
         "redact": lambda p: {"redacted": kn_mod.redact(str(p.get("text") or ""))},
         "effectiveness": lambda p: kn_mod.effectiveness_metrics(p.get("replies") or [], p.get("escalations") or []),
     }
@@ -193,7 +288,7 @@ class CustomerServiceService:
         if action == "samples":
             return self._samples()
         if action in self._V12_ACTIONS:
-            data = self._V12_ACTIONS[action](payload)
+            data = _redact_data(self._V12_ACTIONS[action](payload))
             return AgentResult(agent=self.id, action=action, summary=f"{action} 结果",
                                data=data, meta={"engine": "rma-knowledge"})
         message = (payload.get("message") or payload.get("question") or "").strip()
@@ -206,21 +301,30 @@ class CustomerServiceService:
         # FR-090：多语言输出（可选 language 参数；有 LLM 时翻译并校验关键事实保留，否则标注未翻译）
         lang = str(payload.get("language") or payload.get("locale") or "").strip().lower()
         if lang and not lang.startswith("zh") and res.ok and res.data.get("reply"):
+            original = str(res.data["reply"])
             translated = None
             if config.llm_enabled():
                 try:
                     from shared.infrastructure import llm
                     translated = llm.chat([
                         {"role": "system", "content": f"Translate the customer service reply into language '{lang}'. Keep SKU, order numbers, quantities, currency, dates and numbers exactly unchanged. Output only the translation."},
-                        {"role": "user", "content": res.data["reply"]},
+                        {"role": "user", "content": original},
                     ], max_tokens=400)
                 except Exception:  # noqa: BLE001
                     translated = None
             if translated:
-                res.data["reply"] = translated
-                res.data["draft_text"] = translated
-                res.data["language"] = lang
-                res.data["language_preserved_facts"] = True
+                translated = kn_mod.redact(sanitize_text(translated, config.RULES["max_reply_chars"]))
+                ok, reason = _translation_ok(original, translated)
+                if ok:
+                    res.data["reply"] = translated
+                    res.data["draft_text"] = translated
+                    res.data["language"] = lang
+                    res.data["language_preserved_facts"] = True
+                    res.summary = translated
+                else:
+                    res.data["language"] = "zh"
+                    res.data["language_preserved_facts"] = False
+                    res.warnings.append(f"多语言翻译未通过事实/护栏校验（{reason}），已返回中文原文")
             else:
                 res.data["language"] = "zh"
                 res.warnings.append(f"多语言输出需要可用 LLM；当前未配置或调用失败，已返回中文原文（请求语言：{lang}）")
@@ -258,19 +362,20 @@ class CustomerServiceService:
         persist = payload.get("persist", True)
         state = self._sessions.setdefault(session_id, {"order_sn": None, "sku": None, "last_category": None})
         with state_store.db() as conn:
-            # 1) 安全边界
-            sec = self._security_check(message)
-            if sec:
-                reply = sanitize_text(sec["reply"], config.RULES["max_reply_chars"])
-                data = {"reply": reply, "category": "security", "category_label": "安全边界", "subcategory": sec["sub"],
-                        "confidence": 1.0, "entities": {}, "follow_ups": [], "session_id": session_id}
-                res = AgentResult(agent=self.id, action="chat", summary=reply, data=data, evidence=sec["evidence"],
-                                  meta={"guardrail": True, "engine": "rule", "intent": "security", "confidence": 1.0})
-                self._persist(conn, session_id, message, "security", sec["sub"], reply, res.meta, persist)
-                return res
+            # 1) 3C 安全信号优先分流（FR-086/§9.5.5）：安全信号不能被提示注入等其他分支吞掉
+            def _field(name: str) -> str | None:
+                v = payload.get(name)
+                if v not in (None, ""):
+                    return str(v)
+                pats = {"model": r"型号\s*[:：]?\s*([A-Za-z0-9_-]{2,})",
+                        "batch": r"批次\s*[:：]?\s*([A-Za-z0-9_-]{2,})",
+                        "region": r"(?:地区|站点)\s*[:：]?\s*([A-Za-z一-鿿]{2,})",
+                        "usage": r"(?:使用情境|用途)\s*[:：]?\s*([^，。；\s]{2,})"}.get(name)
+                m = re.search(pats, message) if pats else None
+                return m.group(1) if m else None
 
-            # 1.5) 3C 安全信号分流（FR-086）：安全消息必须在主聊天流程立即升级，不进入普通问答
-            tri = rma_mod.triage_3c(message)
+            tri = rma_mod.triage_3c(message, _field("model"), _field("batch"), _field("region"),
+                                    _field("usage"), payload.get("troubleshooting_record"))
             if tri.get("escalate"):
                 reply = sanitize_text(
                     "已识别到产品安全风险信号，正在立即升级产品安全/合规负责人处理。请先停止使用相关产品；"
@@ -280,7 +385,7 @@ class CustomerServiceService:
                         "subcategory": "3c_safety_escalation", "intent": "safety",
                         "confidence": 1.0, "entities": {}, "follow_ups": [], "session_id": session_id,
                         "applicable_rules": [], "citations": [], "missing_evidence": tri.get("missing_evidence") or [],
-                        "escalation": tri, "order_facts": None, "customer_expression": message,
+                        "escalation": tri, "order_facts": None, "customer_expression": kn_mod.redact(message),
                         "draft_text": reply}
                 res = AgentResult(agent=self.id, action="chat", summary=reply, data=data,
                                   evidence=[{"source": "3C 安全分流", "ref": "FR-086", "detail": "发热冒烟等安全信号立即升级产品安全"}],
@@ -289,7 +394,19 @@ class CustomerServiceService:
                 self._persist(conn, session_id, message, "security", "3c_safety_escalation", reply, res.meta, persist)
                 return res
 
-            # 2) 实体抽取
+            # 2) 安全边界
+            sec = self._security_check(message)
+            if sec:
+                reply = sanitize_text(sec["reply"], config.RULES["max_reply_chars"])
+                data = {"reply": reply, "category": "security", "category_label": "安全边界", "subcategory": sec["sub"],
+                        "confidence": 1.0, "entities": {}, "follow_ups": [], "session_id": session_id,
+                        "customer_expression": kn_mod.redact(message), "draft_text": reply}
+                res = AgentResult(agent=self.id, action="chat", summary=reply, data=data, evidence=sec["evidence"],
+                                  meta={"guardrail": True, "engine": "rule", "intent": "security", "confidence": 1.0})
+                self._persist(conn, session_id, message, "security", sec["sub"], reply, res.meta, persist)
+                return res
+
+            # 3) 实体抽取
             ent = self._extract(message)
             ent["_msg"] = message
             pre_cat, _, _ = self._classify(message, ent, False)
@@ -334,21 +451,56 @@ class CustomerServiceService:
             ctx["category"] = category
             ctx["sub"] = sub
 
-            # 5) 生成回复
-            gen = self._generate(message, category, sub, ent, ctx, state)
-            # FR-083：如请求提供知识切片，检索适用规则并附加到草稿（无命中不编造）
-            slices = payload.get("slices")
-            if isinstance(slices, list) and slices:
+            # 5) 知识检索：先检索适用规则，把命中作为生成约束/引用依据（FR-082/083）
+            slices = list(_load_server_slices())
+            if isinstance(payload.get("slices"), list):
+                slices.extend(payload["slices"])
+            knowledge_hits: list[dict[str, Any]] = []
+            knowledge_missing: list[str] = []
+            knowledge_conflicts: list[str] = []
+            if slices:
                 try:
-                    hit_res = kn_mod.search_hits(message, slices, role="student", limit=3)
-                    gen.setdefault("applicable_rules", hit_res.get("hits") or [])
-                    if hit_res.get("hits"):
-                        gen.setdefault("citations", [{"source": h.get("source"), "section": h.get("section"),
-                                                      "title": h.get("title")} for h in hit_res["hits"]])
-                    else:
-                        gen.setdefault("missing_evidence", ["未检索到适用的已发布规则，需人工确认政策依据"])
+                    hit_res = kn_mod.search_hits(message, slices, role=str(payload.get("_server_role") or "student"), limit=3)
+                    knowledge_conflicts = hit_res.get("conflicts") or []
+                    if knowledge_conflicts:
+                        knowledge_missing.append("规则冲突，已停止自动建议并转人工：" + "；".join(knowledge_conflicts))
+                    knowledge_hits = hit_res.get("hits") or []
+                    if not knowledge_hits and not knowledge_conflicts:
+                        knowledge_missing.append("未检索到适用的已发布规则，需人工确认政策依据")
                 except Exception:  # noqa: BLE001
-                    gen.setdefault("missing_evidence", ["知识检索失败，未生成规则引用"])
+                    knowledge_missing.append("知识检索失败，未生成规则引用")
+            ctx["knowledge_hits"] = knowledge_hits
+            gen = self._generate(message, category, sub, ent, ctx, state)
+            # 引用支持性核验：仅保留真正被引用原文支持的规则，并作为草稿依据
+            supported_hits: list[dict[str, Any]] = []
+            unsupported: list[dict[str, Any]] = []
+            if knowledge_hits:
+                draft_claim = str(gen.get("reply") or "")
+                for h in knowledge_hits:
+                    vc = kn_mod.verify_citation(draft_claim, str(h.get("source") or ""), str(h.get("section") or ""),
+                                                str(h.get("text") or ""), knowledge_hits)
+                    if vc.get("supported"):
+                        supported_hits.append({**h, "citation_check": vc})
+                    else:
+                        unsupported.append(vc)
+            missing_evidence = list(gen.get("missing_evidence") or [])
+            missing_evidence.extend(knowledge_missing)
+            citation_extra = None
+            if supported_hits:
+                gen["applicable_rules"] = supported_hits
+                gen["citations"] = [{"source": h.get("source"), "section": h.get("section"),
+                                     "title": h.get("title"), "quoted_text": h.get("text"),
+                                     "support_status": "supported"} for h in supported_hits]
+                # 规则驱动生成：政策/售后类回复在答复中明确规则依据，不改变已有事实与合规边界
+                if category in ("after_sales", "order", "logistics", "general") and "依据" not in str(gen.get("reply") or ""):
+                    g0 = supported_hits[0]
+                    citation_extra = f"（依据：{g0.get('source')}·{g0.get('section')}）"
+                    if len(str(gen.get("reply") or "")) + len(citation_extra) <= config.RULES["max_reply_chars"]:
+                        gen["reply"] = str(gen.get("reply") or "") + citation_extra
+            if unsupported:
+                missing_evidence.append("以下引用未能支持结论，已剔除：" +
+                                        "；".join(str(u.get("reason") or "") for u in unsupported[:2]))
+            gen["missing_evidence"] = missing_evidence
             reply = sanitize_text(gen["reply"], config.RULES["max_reply_chars"])
             meta = {"guardrail": True, "engine": "rule", "intent": category, "sub_intent": sub,
                     "confidence": round(gen.get("confidence", 0.9), 2)}
@@ -367,6 +519,13 @@ class CustomerServiceService:
                     ok, reason = self._llm_output_ok(cand, rule_reply, category, sub, ctx)
                     if ok:
                         reply = cand
+                        # FR-082/083：LLM 润色后仍保留规则引用依据，避免润色丢弃“（依据：...）”
+                        if citation_extra and "依据" not in reply:
+                            max_chars = config.RULES["max_reply_chars"]
+                            if len(reply) + len(citation_extra) <= max_chars:
+                                reply = reply + citation_extra
+                            else:
+                                reply = truncate_sentences(reply, max(20, max_chars - len(citation_extra))) + citation_extra
                         meta["engine"] = "llm+guardrail"
                         meta["llm_model"] = config.LLM_CONFIG["model"]
                         meta["llm_provider"] = config.LLM_CONFIG.get("provider")
@@ -421,9 +580,11 @@ class CustomerServiceService:
             }
             data["reply"] = kn_mod.redact(data["reply"])
             data["draft_text"] = data["reply"]
+            data["customer_expression"] = kn_mod.redact(str(data.get("customer_expression") or ""))
             data.update(gen.get("data_extra", {}))
-            res = AgentResult(agent=self.id, action="chat", summary=reply, data=data, evidence=evidence, warnings=warnings, meta=meta)
-            self._persist(conn, session_id, message, category, sub, reply, meta, persist)
+            safe_reply = kn_mod.redact(str(data.get("reply") or reply))
+            res = AgentResult(agent=self.id, action="chat", summary=safe_reply, data=data, evidence=evidence, warnings=warnings, meta=meta)
+            self._persist(conn, session_id, message, category, sub, safe_reply, meta, persist)
             res.meta["guardrail"] = True
             return res
 

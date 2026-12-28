@@ -19,6 +19,20 @@ def D(v: Any) -> Decimal:
         return Decimal("0")
 
 
+def parse_decimal(v: Any) -> Decimal | None:
+    """严格解析金额：None/空串返回 None；非数字、NaN、Infinity 返回 None（不静默按 0）。"""
+    if v in (None, ""):
+        return None
+    try:
+        s = str(v).strip().replace(",", "")
+        if not s:
+            return None
+        d = Decimal(s)
+        return d if d.is_finite() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def cents(v: Any) -> int:
     """原始分币整数（若传入元字符串则转分币）。"""
     return int((D(v) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
@@ -44,7 +58,7 @@ CALIBERS = {
 def deduction_scope(caliber: str, custom: dict[str, str] | None = None) -> dict[str, str]:
     """FR-042：任何「利润」都必须附扣费范围表；未知项不按 0 处理。"""
     base = {
-        "订单额": {"折扣": "未知", "退款": "未扣", "商品成本": "未扣", "平台费": "未扣", "履约费": "未扣", "广告费": "未扣"},
+        "订单额": {"折扣": "已扣", "退款": "未扣", "商品成本": "未扣", "平台费": "未扣", "履约费": "未扣", "广告费": "未扣"},
         "净实收": {"折扣": "已扣（若收款为折后）", "退款": "已扣", "商品成本": "未扣", "平台费": "未扣", "履约费": "未扣", "广告费": "未扣"},
         "贡献利润": {"折扣": "已扣", "退款": "已扣", "商品成本": "已扣", "平台费": "已扣", "履约费": "已扣", "广告费": "已扣"},
         "结算": {"折扣": "未知", "退款": "可能跨期", "商品成本": "未扣", "平台费": "视结算明细", "履约费": "视结算明细", "广告费": "未扣"},
@@ -65,12 +79,12 @@ def fx_convert(amount_cny: Any, fx: dict[str, Any] | None, as_of: str | None = N
     rate = D(fx.get("rate"))
     src = str(fx.get("fx_source") or fx.get("source") or "").strip()
     date_val = str(fx.get("fx_date") or fx.get("effective_date") or "").strip()
-    direction = str(fx.get("direction") or "1 USD = rate CNY")
+    direction = str(fx.get("direction") or "").strip()
     base = str(fx.get("base_currency") or "USD").upper()
     quote = str(fx.get("quote_currency") or "CNY").upper()
     meta.update({"rate": fmt(rate), "fx_date": date_val, "effective_date": date_val, "fx_source": src,
-                 "direction": direction, "base_currency": base, "quote_currency": quote})
-    if rate <= 0 or not src or not date_val or (base, quote) != ("USD", "CNY"):
+                 "direction": direction or None, "base_currency": base, "quote_currency": quote})
+    if rate <= 0 or not src or not date_val or not direction or (base, quote) != ("USD", "CNY"):
         meta.update({"status": "STOPPED", "stop_reason": "汇率缺失或无效（必须带 USD/CNY 方向、日期与来源），停止折算"})
         return None, meta
     # FR-044：方向必须是 1 USD = rate CNY，不能反向使用
@@ -82,13 +96,19 @@ def fx_convert(amount_cny: Any, fx: dict[str, Any] | None, as_of: str | None = N
     try:
         from datetime import date as _date
         _date.fromisoformat(date_val)
+        if as_of:
+            _date.fromisoformat(str(as_of)[:10])
     except ValueError:
-        meta.update({"status": "STOPPED", "stop_reason": f"汇率日期非法（{date_val}），无法核验历史汇率"})
+        meta.update({"status": "STOPPED", "stop_reason": f"汇率日期或观察日非法（{date_val} / {as_of}），无法核验历史汇率"})
         return None, meta
-    if as_of and date_val > as_of:
+    if as_of and date_val > str(as_of)[:10]:
         meta.update({"status": "STOPPED", "stop_reason": f"汇率日期 {date_val} 晚于观察日 {as_of}，历史订单须使用其保存汇率"})
         return None, meta
-    return (D(amount_cny) / rate).quantize(CENT, rounding=ROUND_HALF_UP), meta
+    amount = parse_decimal(amount_cny)
+    if amount is None:
+        meta.update({"status": "STOPPED", "stop_reason": f"折算金额缺失或非法：{amount_cny!r}"})
+        return None, meta
+    return (amount / rate).quantize(CENT, rounding=ROUND_HALF_UP), meta
 
 
 def caliber_table(sources: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -123,8 +143,22 @@ def profit_bridge(
         missing.append("履约费（fulfillment_fee）")
     if ad_fee in (None, ""):
         missing.append("广告费（ad_fee）")
+    # 严格解析金额：非数字字符串不能被 D() 静默变成 0 从而输出虚假利润
+    invalid = []
+    for name, raw in (("gross_sales", gross_sales), ("discount", discount), ("refund", refund),
+                      ("cogs_usd", cogs_usd), ("cost_cny", cost_cny), ("platform_fee", platform_fee),
+                      ("fulfillment_fee", fulfillment_fee), ("ad_fee", ad_fee)):
+        if raw not in (None, "") and parse_decimal(raw) is None:
+            invalid.append(f"{name}={raw!r}")
+    if invalid:
+        scope = deduction_scope("贡献利润", {k: "未知" for k in ("商品成本", "平台费", "履约费", "广告费")})
+        return {"status": "STOPPED", "stop_reason": "金额字段非法：" + "、".join(invalid) + "；不输出正常利润率",
+                "contribution_profit": None, "contribution_rate": None, "missing_fields": missing + invalid,
+                "fx": {"direction": "USD 口径", "rate": None, "fx_date": None, "effective_date": None,
+                       "fx_source": None, "status": "stopped", "stop_reason": "金额字段非法"},
+                "deduction_scope": scope}
 
-    cogs = D(cogs_usd)
+    cogs = parse_decimal(cogs_usd) if cogs_usd not in (None, "") else Decimal("0")
     fx_meta = {"direction": "USD 口径", "rate": None, "fx_date": None, "effective_date": None,
                "fx_source": None, "status": "ok", "stop_reason": None}
     if cost_cny not in (None, ""):
@@ -139,9 +173,13 @@ def profit_bridge(
         return {"status": "STOPPED", "stop_reason": "关键成本/费用缺失：" + "、".join(missing) + "；不输出正常利润率",
                 "contribution_profit": None, "contribution_rate": None, "missing_fields": missing,
                 "fx": fx_meta, "deduction_scope": scope}
-    gross, disc, ref = D(gross_sales), D(discount), D(refund)
+    gross = parse_decimal(gross_sales) if gross_sales not in (None, "") else Decimal("0")
+    disc = parse_decimal(discount) if discount not in (None, "") else Decimal("0")
+    ref = parse_decimal(refund) if refund not in (None, "") else Decimal("0")
     net_sales = gross - disc - ref
-    pf, ff, af = D(platform_fee), D(fulfillment_fee), D(ad_fee)
+    pf = parse_decimal(platform_fee)
+    ff = parse_decimal(fulfillment_fee)
+    af = parse_decimal(ad_fee)
     if net_sales <= 0:
         return {"status": "STOPPED", "stop_reason": "净销售 ≤ 0，不输出正常利润率", "net_sales": fmt(net_sales),
                 "contribution_profit": None, "contribution_rate": None,
@@ -187,6 +225,10 @@ def aggregate_multi_sku(items: list[dict[str, Any]]) -> dict[str, Any]:
         if it.get("contribution_profit") is None or it.get("net_sales") is None or it.get("status") == "STOPPED":
             missing.append(it.get("sku") or it.get("order_no") or "未知")
             continue
+        if D(it["net_sales"]) <= 0:
+            return {"status": "STOPPED", "stop_reason": f"SKU {it.get('sku') or it.get('order_no') or '未知'} 净销售 ≤ 0，不输出汇总利润率",
+                    "missing_skus": [it.get("sku") or it.get("order_no") or "未知"], "total_net_sales": None,
+                    "total_contribution_profit": None, "contribution_rate": None}
         total_net += D(it["net_sales"])
         total_profit += D(it["contribution_profit"])
     if total_net <= 0 or missing:
@@ -228,7 +270,16 @@ def refund_cost_reversal(refund_type: str = "", unit_cost: Any = None, quantity:
                          inspection_record: Any = None, cost_approved: bool = True) -> dict[str, Any]:
     """FR-052 / 9.3.7：区分退回可售/残次/仅退款不退货；成本回转须有检验/处置依据，不自动冲回净成本。"""
     rtype = str(refund_type or "").strip()
-    qty = int(D(quantity)) if quantity not in (None, "") else 1
+    try:
+        qty = int(float(quantity)) if quantity not in (None, "") else 1
+    except (TypeError, ValueError):
+        qty = 0
+    if qty <= 0:
+        return {"refund_type": rtype, "quantity": qty, "status": "待补证据", "cost_reversal": 0.0,
+                "reason": "退款数量必须为正整数", "requires_evidence": True}
+    if unit_cost not in (None, "") and (parse_decimal(unit_cost) is None or parse_decimal(unit_cost) < 0):
+        return {"refund_type": rtype, "quantity": qty, "status": "待补证据", "cost_reversal": 0.0,
+                "reason": "单位成本必须为非负数字", "requires_evidence": True}
     total_cost = D(unit_cost) * qty if unit_cost not in (None, "") else None
     base = {"refund_type": rtype, "quantity": qty, "unit_cost": fmt(D(unit_cost)) if unit_cost not in (None, "") else None,
             "total_cost": fmt(total_cost) if total_cost is not None else None,
@@ -258,9 +309,13 @@ def refund_cost_reversal(refund_type: str = "", unit_cost: Any = None, quantity:
         return base
     if rtype == "残次":
         dq = int(D(defect_qty)) if defect_qty not in (None, "") else qty
-        base.update({"status": "ok", "restock_qty": 0, "defect_qty": dq, "cost_reversal": 0.0,
+        dq = max(0, min(dq, qty))
+        base.update({"status": "ok" if cost_approved else "待补证据", "restock_qty": 0, "defect_qty": dq,
+                     "cost_reversal": 0.0,
                      "disposal": "检验确认残次，不重新入库；成本处置需按报废/折价证据处理，不自动冲回",
                      "inspection_record": inspection_record})
+        if not cost_approved:
+            base["reason"] = "成本尚未核定，暂不处理成本回转"
         return base
     # 仅退款不退货：没有实物回收，不回转成本
     base.update({"status": "ok", "restock_qty": 0, "cost_reversal": 0.0,
@@ -303,14 +358,17 @@ def reconcile_matching(orders: list[dict[str, Any]], settlements: list[dict[str,
         pair_n = min(len(os_), len(ss))
         for idx in range(pair_n):
             o, s = os_[idx], ss[idx]
-            o_sign = str(o.get("sign_semantics") or s.get("sign_semantics") or "").strip()
-            s_sign = str(s.get("sign_semantics") or o.get("sign_semantics") or "").strip()
+            o_sign = str(o.get("sign_semantics") or "").strip()
+            s_sign = str(s.get("sign_semantics") or "").strip()
             sign_mismatch = bool(o_sign and s_sign and o_sign != s_sign)
             sign_ok = bool(o_sign and s_sign and o_sign == s_sign)
             if sign_mismatch:
                 unmatched.append({"match_key": " | ".join(k), "side": "sign_semantics_mismatch",
                                   "reason": f"订单符号语义与结算不一致：{o_sign} vs {s_sign}"})
                 continue
+            if not o_sign or not s_sign:
+                # 仅一侧提供或两侧都缺失时不能判定符号语义已校验；保留差异但明确标记未校验
+                sign_ok = False
             expected, actual = D(o.get("expected_amount")), D(s.get("actual_amount"))
             difference = actual - expected
             if difference == 0:
@@ -341,7 +399,8 @@ def reconcile_matching(orders: list[dict[str, Any]], settlements: list[dict[str,
                                   "record_id": s.get("record_id") or s.get("order_no")})
     # 先看金额影响，再看可行动性（FR-050）
     diffs.sort(key=lambda x: (-x["impact_scale"], -x["actionability"]))
-    return {"status": "ok", "matched_keys": len(all_keys) - len(unmatched), "unmatched": unmatched,
+    matched_key_count = len({k for k in all_keys if o_by_key.get(k) and s_by_key.get(k)})
+    return {"status": "ok", "matched_keys": matched_key_count, "unmatched": unmatched,
             "row_expansion": expanded, "diffs": diffs, "diff_count": len(diffs),
             "note": "缺适用费率版本时只标差异，不认定平台收费错误；每条差异可回溯至原单号与原记录 ID"}
 
@@ -350,14 +409,47 @@ def month_end_refresh(original: dict[str, Any], new_adjustments: dict[str, Any],
                       version: str = "v1", business_date: str | None = None, observed_at: str | None = None) -> dict[str, Any]:
     """FR-054 / 9.3.8：保留口径版本、业务日期与观察日期，不静默覆盖旧结论。"""
     adj = new_adjustments or {}
-    pf_val = None if original.get("platform_fee") in (None, "") else D(original.get("platform_fee")) + D(adj.get("platform_fee", 0))
-    ad_val = None if original.get("ad_fee") in (None, "") else D(original.get("ad_fee")) + D(adj.get("ad_fee", 0))
+    allowed_adj = {"gross_sales", "discount", "refund", "cogs_usd", "cost_cny", "platform_fee",
+                   "fulfillment_fee", "ad_fee"}
+    unknown_adj = [k for k in adj if k not in allowed_adj]
+    if unknown_adj:
+        return {"status": "STOPPED", "stop_reason": f"未知调整项：{unknown_adj}，不擅自忽略",
+                "caliber_version": version, "business_date": business_date, "observed_at": observed_at,
+                "original_contribution_profit": original.get("contribution_profit"),
+                "new_contribution_profit": None, "delta": None, "history": list(original.get("history") or []),
+                "change_explanation": "存在未识别调整项，停止月末回刷"}
+
+    def _merged(key: str):
+        if key in adj:
+            base = D(original.get(key)) if original.get(key) not in (None, "") else Decimal("0")
+            add = parse_decimal(adj.get(key))
+            if add is None:
+                return "__INVALID__"
+            return base + add
+        return original.get(key)
+
+    gross_val = _merged("gross_sales")
+    disc_val = _merged("discount")
+    refund_val = _merged("refund")
+    pf_val = _merged("platform_fee")
+    ff_val = _merged("fulfillment_fee")
+    ad_val = _merged("ad_fee")
+    cogs_val = _merged("cogs_usd")
+    cost_cny_val = _merged("cost_cny")
+    if "__INVALID__" in (gross_val, disc_val, refund_val, pf_val, ff_val, ad_val, cogs_val, cost_cny_val):
+        return {"status": "STOPPED", "stop_reason": "调整项金额非法", "caliber_version": version,
+                "business_date": business_date, "observed_at": observed_at,
+                "original_contribution_profit": original.get("contribution_profit"),
+                "new_contribution_profit": None, "delta": None, "history": list(original.get("history") or []),
+                "change_explanation": "调整项金额非法，停止月末回刷"}
     recalculated = profit_bridge(
-        gross_sales=original.get("gross_sales", 0), discount=original.get("discount", 0),
-        refund=D(original.get("refund", 0)) + D(adj.get("refund", 0)),
-        cogs_usd=original.get("cogs_usd"), platform_fee=pf_val,
-        fulfillment_fee=original.get("fulfillment_fee"), ad_fee=ad_val,
-        as_of=observed_at or business_date,
+        gross_sales=gross_val if gross_val not in (None, "") else 0,
+        discount=disc_val if disc_val not in (None, "") else 0,
+        refund=refund_val if refund_val not in (None, "") else 0,
+        cogs_usd=cogs_val, cost_cny=cost_cny_val,
+        platform_fee=pf_val, fulfillment_fee=ff_val, ad_fee=ad_val,
+        fx=original.get("fx"), as_of=observed_at or business_date,
+        missing_detail_count=int(original.get("missing_detail_count") or 0),
     )
     old_profit = original.get("contribution_profit")
     new_profit = recalculated.get("contribution_profit")
@@ -365,18 +457,26 @@ def month_end_refresh(original: dict[str, Any], new_adjustments: dict[str, Any],
     if old_profit not in (None, "") and new_profit is not None:
         delta = fmt(D(new_profit) - D(old_profit))
     history = list(original.get("history") or [])
+    original_snapshot = {
+        "caliber_version": original.get("caliber_version") or original.get("version"),
+        "business_date": original.get("business_date") or business_date,
+        "observed_at": original.get("observed_at") or observed_at,
+        "contribution_profit": old_profit,
+        "net_sales": original.get("net_sales"),
+        "contribution_rate": original.get("contribution_rate"),
+    }
     record = {"caliber_version": version, "business_date": business_date, "observed_at": observed_at,
               "base_profit": old_profit, "new_profit": new_profit, "delta": delta,
-              "new_adjustments": new_adjustments or {},
+              "new_adjustments": new_adjustments or {}, "original_snapshot": original_snapshot,
               "note": "旧结论保留原口径版本与日期，不静默覆盖"}
     history.append(record)
-    return {"caliber_version": version, "business_date": business_date, "observed_at": observed_at,
+    return {"status": recalculated.get("status"), "caliber_version": version, "business_date": business_date,
+            "observed_at": observed_at,
             "original_contribution_profit": old_profit, "new_contribution_profit": new_profit, "delta": delta,
             "recalculated": recalculated, "history": history,
             "change_explanation": (f"口径版本 {version}，业务日期 {business_date or '—'}，观察日期 {observed_at or '—'}；"
                                    f"新进调整 {new_adjustments or {}} 后重新汇总："
                                    f"贡献利润 {old_profit} → {new_profit}（变化 {delta}）；旧结论保留原口径版本与日期，未静默覆盖")}
-
 
 UNVERIFIED_CAUSAL = ("由于平台错误", "平台多扣", "一定是平台", "确认平台收费错误")
 
@@ -385,8 +485,9 @@ def evidence_explanation(text: str, diffs: list[dict[str, Any]] | None = None) -
     """FR-055/056：圈出无证据因果词并替换为差异事实与待验证假设。"""
     hits = [w for w in UNVERIFIED_CAUSAL if w in (text or "")]
     if hits:
-        top = (diffs or [{}])[0]
-        safe = (f"发现 {len(diffs or [])} 条对账差异（最大差额 {top.get('difference', '—')} {top.get('unit', '')}，"
+        dlist = list(diffs or [])
+        top = max(dlist, key=lambda d: abs(float(d.get("impact_scale") if d.get("impact_scale") is not None else d.get("difference") or 0)), default={})
+        safe = (f"发现 {len(dlist)} 条对账差异（最大差额 {top.get('difference', '—')} {top.get('unit', '')}，"
                 f"原记录 {top.get('source_record_id', '—')}）；原因尚未证实，建议按取证清单核实适用费率版本与跨期明细。")
         return {"status": "revised", "unverified_causal_claims": hits, "revised_text": safe,
                 "note": "数字可复算、差异可定位、没有证据的原因不装成事实；财务确认后才形成业务结论"}

@@ -5,6 +5,8 @@
 - chat_messages：客服会话消息
 - acceptance_runs：验收运行记录
 - research_runs：选品调研九步流程快照
+- supply_runs / supply_purchase_orders / supply_state_kv：供应链运行检查点、本地采购单与审批/回执/账本
+- ad_experiments / ad_experiment_history：广告单变量实验单与 L2 审批历史
 不保存任何模拟业务数据；业务数据全部实时/缓存自 ERP OpenAPI。
 """
 from __future__ import annotations
@@ -31,6 +33,33 @@ CREATE TABLE IF NOT EXISTS research_runs (
     run_id TEXT UNIQUE, created_at TEXT, keyword TEXT, marketplace TEXT, sku TEXT,
     status TEXT, total_score REAL, grade TEXT, recommendation TEXT, payload_json TEXT
 );
+CREATE TABLE IF NOT EXISTS supply_runs (
+    run_id TEXT PRIMARY KEY, sku_key TEXT, as_of TEXT, status TEXT, checkpoint TEXT,
+    idempotency_key TEXT, payload_json TEXT, updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS supply_purchase_orders (
+    po_id TEXT PRIMARY KEY, run_id TEXT, sku_key TEXT, supplier_id TEXT, supplier_name TEXT,
+    qty REAL, unit_price REAL, total REAL, currency TEXT, status TEXT, approval_status TEXT,
+    risk_level TEXT, approval_route TEXT, idempotency_key TEXT, approval_id TEXT,
+    erp_po_no TEXT, erp_receipt_status TEXT, created_at TEXT, updated_at TEXT, payload_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_supply_po_erp_no ON supply_purchase_orders(erp_po_no);
+CREATE INDEX IF NOT EXISTS idx_supply_po_run ON supply_purchase_orders(run_id);
+CREATE TABLE IF NOT EXISTS supply_state_kv (
+    key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS ad_experiments (
+    experiment_id TEXT PRIMARY KEY, object TEXT, date_window TEXT, population TEXT,
+    primary_metric TEXT, guardrail_metric TEXT, budget_cap REAL, stop_line TEXT, owner TEXT,
+    rollback_action TEXT, approval_status TEXT, requested_by_role TEXT, approver_identity TEXT,
+    approver_label TEXT, decision_note TEXT, why_change TEXT, created_at TEXT, updated_at TEXT,
+    payload_json TEXT
+);
+CREATE TABLE IF NOT EXISTS ad_experiment_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, experiment_id TEXT, action TEXT, actor TEXT, note TEXT,
+    status TEXT, created_at TEXT, payload_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ad_exp_history ON ad_experiment_history(experiment_id);
 """
 
 

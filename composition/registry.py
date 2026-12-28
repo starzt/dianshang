@@ -18,11 +18,10 @@ def _load() -> None:
     from contexts.advertising.interface.agent import AdvertisingAgent
     from contexts.customer_service.interface.agent import CustomerServiceAgent
     from contexts.finance.interface.agent import FinanceAgent
-    from contexts.forecast.interface.agent import ForecastAgent
     from contexts.selection.interface.agent import SelectionAgent
     from contexts.supply_chain.interface.agent import SupplyChainAgent
 
-    for cls in (CustomerServiceAgent, SupplyChainAgent, SelectionAgent, FinanceAgent, AdvertisingAgent, ForecastAgent):
+    for cls in (CustomerServiceAgent, SupplyChainAgent, SelectionAgent, FinanceAgent, AdvertisingAgent):
         agent = cls()
         _AGENTS[agent.id] = agent
     _LOADED = True
@@ -60,6 +59,9 @@ def dispatch(agent_id: str, action: str, payload: dict[str, Any] | None = None, 
         if action == "approve_order" and ident.role == "approver":
             data["actor"] = ident.approval_actor or data.get("actor")
             data["approver_identity"] = ident.approver_identity
+        elif action == "approve_order" and ident.is_admin:
+            # 管理员可显式提供审批人身份；未提供时以 admin 身份审批（域层按管理员覆盖处理多级审批）
+            data["actor"] = data.get("actor") or "admin"
     if agent_id == "advertising" and action == "approve_experiment" and ident.role == "approver":
         data["approver_identity"] = ident.approver_identity
         data["approver_label"] = ident.approver_label

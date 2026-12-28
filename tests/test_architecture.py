@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTEXTS = ["customer_service", "selection", "supply_chain", "finance", "advertising", "forecast"]
+CONTEXTS = ["customer_service", "selection", "supply_chain", "finance", "advertising"]
 LAYERS = ["domain", "application", "infrastructure", "interface"]
 
 
@@ -96,7 +96,7 @@ class TestArchitecture(unittest.TestCase):
     def test_interface_agents_registered_for_all_contexts(self):
         from composition.registry import list_agents
         ids = {a["id"] for a in list_agents()}
-        self.assertEqual(ids, {"customer_service", "supply_chain", "selection", "finance", "advertising", "forecast"})
+        self.assertEqual(ids, {"customer_service", "supply_chain", "selection", "finance", "advertising"})
         for ctx in CONTEXTS:
             files = list((ROOT / "contexts" / ctx / "interface").glob("agent.py"))
             self.assertEqual(len(files), 1, f"{ctx} 缺少 interface/agent.py")

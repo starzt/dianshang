@@ -99,6 +99,8 @@ class SelectionService:
         "history": {"label": "调研历史", "description": "最近 12 次调研摘要"},
         "get_run": {"label": "读取报告", "description": "按 run_id 读取某次调研完整报告", "params": {"run_id": "如 RS20261224xxxx"}},
         "options": {"label": "演示示例", "description": "默认示例提问（真实 ERP SKU/类目/报价）与参数说明"},
+        "progress": {"label": "调研阶段进度", "description": "按 progress_id 查询九步流程实时阶段状态（运行中/完成/失败/跳过，FR-017）",
+                     "params": {"progress_id": "ask/research 传入的进度标识"}},
     }
 
     def __init__(self) -> None:
@@ -166,6 +168,14 @@ class SelectionService:
                                data=rec, meta={"engine": "research-pipeline"})
         if action == "options":
             return self._options()
+        if action == "progress":
+            pid = str(payload.get("progress_id") or "").strip()
+            if not pid:
+                raise AgentError("INVALID_PAYLOAD", "progress_id 不能为空")
+            prog = pipeline.get_progress(pid)
+            return AgentResult(agent=self.id, action="progress",
+                               summary=f"调研进度：{prog.get('status')}（当前阶段 {prog.get('current') or '—'}）",
+                               data=prog, meta={"engine": "selection-progress"})
         raise AgentError("UNKNOWN_ACTION", action)
 
     def _options(self) -> AgentResult:
@@ -249,6 +259,9 @@ class SelectionService:
 
         # 2) 意图识别与路由（V1.2 FR-001 / FR-002）
         intent = intent_mod.classify_intent(message, products=products)
+        if parsed["is_adjustment"] and state.get("params"):
+            # 多轮参数微调（如「成本 55 元、MOQ 30 呢？」）沿用上一轮参数重跑九步，不进入单工具分类
+            intent = {**intent, "intent": "full_pipeline", "label": intent_mod.INTENT_LABELS["full_pipeline"]}
         if state.get("awaiting_keyword") and parsed["params"].get("keyword"):
             intent = {**intent, "intent": "full_pipeline", "label": intent_mod.INTENT_LABELS["full_pipeline"]}
         tool_intent = intent["intent"]
@@ -309,12 +322,18 @@ class SelectionService:
                                meta={"engine": "selection-qa", "cache": ds.cache_info()})
 
         # 5) 运行九步流程
+        progress_id = str(payload.get("progress_id") or "").strip() or None
         try:
-            result = pipeline.run_research(params)
+            result = pipeline.run_research(params, progress_id=progress_id)
         except ValueError as exc:
+            pipeline.progress_fail(progress_id, str(exc))
             raise AgentError("INVALID_PAYLOAD", str(exc))
         except ERPError as exc:
+            pipeline.progress_fail(progress_id, exc.message)
             raise AgentError("DATA_UNAVAILABLE", f"ERP 数据暂不可用：{exc.message}", 503)
+        except Exception as exc:  # noqa: BLE001 - 确保进度不会停在运行中
+            pipeline.progress_fail(progress_id, f"{type(exc).__name__}: {exc}")
+            raise
         state["params"] = params
         state["result"] = result
         state["awaiting_keyword"] = False
@@ -458,12 +477,18 @@ class SelectionService:
         keyword = str(payload.get("keyword") or "").strip()
         if not keyword:
             raise AgentError("INVALID_PAYLOAD", "keyword 不能为空")
+        progress_id = str(payload.get("progress_id") or "").strip() or None
         try:
-            result = pipeline.run_research(payload)
+            result = pipeline.run_research(payload, progress_id=progress_id)
         except ValueError as exc:
+            pipeline.progress_fail(progress_id, str(exc))
             raise AgentError("INVALID_PAYLOAD", str(exc))
         except ERPError as exc:
+            pipeline.progress_fail(progress_id, exc.message)
             raise AgentError("DATA_UNAVAILABLE", f"ERP 数据暂不可用：{exc.message}", 503)
+        except Exception as exc:  # noqa: BLE001
+            pipeline.progress_fail(progress_id, f"{type(exc).__name__}: {exc}")
+            raise
         sc = result["score"]
         stages = result["stages"]
         ok_n = sum(1 for s in stages if s["status"] == "ok")

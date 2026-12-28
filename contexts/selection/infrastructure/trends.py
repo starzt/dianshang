@@ -26,10 +26,10 @@ except Exception:  # noqa: BLE001
 
 MARKETPLACES = {
     "US": {"label": "美国 (US)", "hl": "en-US"},
-    "UK": {"label": "英国 (UK)", "hl": "uk-UK"},
+    "UK": {"label": "英国 (UK)", "hl": "en-GB"},
     "DE": {"label": "德国 (DE)", "hl": "de-DE"},
-    "JP": {"label": "日本 (JP)", "hl": "jp-JP"},
-    "CA": {"label": "加拿大 (CA)", "hl": "ca-CA"},
+    "JP": {"label": "日本 (JP)", "hl": "ja-JP"},
+    "CA": {"label": "加拿大 (CA)", "hl": "en-CA"},
 }
 GEO_MAP = {"US": "", "UK": "GB", "DE": "DE", "JP": "JP", "CA": "CA"}
 DATA_SOURCE_LABEL = {

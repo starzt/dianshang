@@ -2,6 +2,7 @@
 """RMA 流程、售后四数字、退货率与根因切分、3C 安全分流（V1.2 FR-073~076 / FR-085 / FR-086）。"""
 from __future__ import annotations
 
+import copy
 from collections import Counter
 from typing import Any
 
@@ -31,7 +32,7 @@ def rma_transition(record: dict[str, Any] | None, to_stage: str, actor: str | No
                    refund_action: str | None = None, restock_action: str | None = None,
                    inspection_record: Any = None) -> dict[str, Any]:
     """FR-073：RMA 状态机：申请→授权→收货→检验→处置，禁止跳步；退款与库存回补分离。"""
-    rec = dict(record or {})
+    rec = copy.deepcopy(record) if record else {}
     if not rec or not rec.get("rma_id"):
         return {"status": "error", "reason": "缺少 RMA 记录（请先创建 rma_id/order_no/return_no）"}
     cur = str(rec.get("stage") or "申请")
@@ -39,8 +40,12 @@ def rma_transition(record: dict[str, Any] | None, to_stage: str, actor: str | No
     if to_stage not in allowed:
         return {"status": "error", "reason": f"非法 RMA 状态迁移：{cur} → {to_stage}（允许：{list(allowed) or '无'}）",
                 "record": rec}
-    if to_stage == "检验" and inspection_record is not None:
-        rec["inspection_record"] = inspection_record
+    if to_stage == "检验":
+        if inspection_record is None and rec.get("inspection_record") is None:
+            return {"status": "error", "reason": "进入检验阶段必须提供检验记录（inspection_record），保证原订单/退货单/检验记录可关联",
+                    "record": rec}
+        if inspection_record is not None:
+            rec["inspection_record"] = inspection_record
     if refund_action is not None:
         rec["refund_action"] = refund_action
     if restock_action is not None:
@@ -57,20 +62,30 @@ def rma_transition(record: dict[str, Any] | None, to_stage: str, actor: str | No
     return {"status": "ok", "record": rec}
 
 
-def four_numbers(return_requests: int, received_returns: int, refund_amount: float,
-                 closed_tickets: int, sources: dict[str, str] | None = None) -> dict[str, Any]:
-    """FR-074：四类数字分开统计，并写明各自「不代表什么」。"""
+def four_numbers(return_requests: int | None, received_returns: int | None, refund_amount: float | None,
+                 closed_tickets: int | None, sources: dict[str, str] | None = None) -> dict[str, Any]:
+    """FR-074：四类数字分开统计，并写明各自「不代表什么」；缺失保留 unknown，不伪造 0。"""
     src = sources or {}
+
+    def _int_or_none(v):
+        if v is None or v == "":
+            return None
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
     return {
-        "return_requests": {"value": int(return_requests), "source": src.get("return_requests", "客户申请"),
+        "return_requests": {"value": _int_or_none(return_requests), "source": src.get("return_requests", "客户申请"),
                             "not_means": "来自客户申请，不代表已退回件数"},
-        "received_returns": {"value": int(received_returns), "source": src.get("received_returns", "仓库收货"),
+        "received_returns": {"value": _int_or_none(received_returns), "source": src.get("received_returns", "仓库收货"),
                              "not_means": "来自仓库收货，不代表全部可再次销售"},
-        "refund_amount": {"value": round(float(refund_amount), 2), "source": src.get("refund_amount", "资金退款"),
+        "refund_amount": {"value": (round(float(refund_amount), 2) if refund_amount not in (None, "") else None),
+                          "source": src.get("refund_amount", "资金退款"),
                           "not_means": "来自资金退款，不代表退货件数"},
-        "closed_tickets": {"value": int(closed_tickets), "source": src.get("closed_tickets", "客服状态"),
+        "closed_tickets": {"value": _int_or_none(closed_tickets), "source": src.get("closed_tickets", "客服状态"),
                            "not_means": "来自客服状态，不代表客户必然满意"},
-        "note": "退款与库存回补是两类不同动作，分别统计；原订单、退货单、检验记录必须可关联",
+        "note": "退款与库存回补是两类不同动作，分别统计；原订单、退货单、检验记录必须可关联；缺失值返回 null 不补 0",
     }
 
 
@@ -111,9 +126,16 @@ def root_cause_split(records: list[dict[str, Any]], fulfilled_by_slice: dict[str
     for key, rows in slices.items():
         reasons = Counter(str(r.get("reason") or "") for r in rows)
         top_reason = reasons.most_common(1)[0][0] if reasons else ""
+        qty_sum = 0
+        for r in rows:
+            raw_q = r.get("returned_qty", r.get("quantity", 1))
+            try:
+                qty_sum += max(0, int(float(raw_q)))
+            except (TypeError, ValueError):
+                qty_sum += 1
         evidence, action = next(((v[0], v[1]) for k, v in _EVIDENCE_MAP.items() if k in top_reason),
                                 ("退货原因标签 + 检验记录", "原因标签不等于根因，需结合评论原文与检验记录进一步核查"))
-        rr = return_rate(len(rows), fulfilled.get(key))
+        rr = return_rate(qty_sum, fulfilled.get(key))
         key_parts = [x.strip() for x in key.split(" / ")]
         style, size, batch, site = (key_parts + ["", "", "", ""])[:4]
         review_quotes = [str(x) for x in (reviews or []) if top_reason and top_reason in str(x)][:3]
@@ -133,7 +155,7 @@ def root_cause_split(records: list[dict[str, Any]], fulfilled_by_slice: dict[str
         if len(reasons) > 1:
             chain.append(f"同切片存在多个退货原因：{dict(reasons)}，取多数标签不代表唯一根因")
         out.append({"slice": key, "style": style, "size": size, "batch": batch, "site": site,
-                    "returned_qty": len(rows), "fulfilled_qty": fulfilled.get(key),
+                    "returned_qty": qty_sum, "fulfilled_qty": fulfilled.get(key),
                     "return_rate": rr["return_rate"], "low_sample": rr["low_sample"],
                     "top_reason": top_reason, "reason_distribution": dict(reasons),
                     "evidence_chain": chain, "review_quotes": review_quotes,
@@ -147,7 +169,9 @@ def textile_evidence_card(style: str, size: str, returned_qty: int | None, fulfi
                           description_version: str | None = None, buyer_reason: str | None = None) -> dict[str, Any]:
     """FR-085：只收集完成业务所需信息，不索要无关个人数据；给取证结论与答复草稿。"""
     missing = [k for k, v in {"size_chart_version": size_chart_version, "measured_dimensions": measured_dimensions,
-                              "description_version": description_version, "buyer_reason": buyer_reason}.items() if not v]
+                              "description_version": description_version, "buyer_reason": buyer_reason,
+                              "returned_qty": returned_qty, "fulfilled_qty": fulfilled_qty}.items()
+               if v in (None, "")]
     consistency = []
     if not size_chart_version or not measured_dimensions or not description_version:
         consistency.append("尺码表版本 / 实测尺寸 / 描述版本不齐，无法核对一致性")

@@ -37,8 +37,6 @@ def health_payload(version: str) -> dict[str, Any]:
         "amazon_enabled": bool(config.CRAWLER.get("amazon_enabled", True)),
         "trends_enabled": bool(config.CRAWLER.get("trends_enabled", True)),
         "supplier_enabled": bool(config.CRAWLER.get("supplier_enabled", True)),
-        "timeout": config.CRAWLER.get("timeout"),
-        "trends_timeout": config.CRAWLER.get("trends_timeout"),
     }
     tool_status = {
         "selection_tools": ["market_overview", "trend", "category", "competitor", "review", "keyword", "profit", "supplier", "score"],
@@ -48,13 +46,14 @@ def health_payload(version: str) -> dict[str, Any]:
     return {
         "ok": True, "status": "ok" if erp_ok else "degraded", "version": version, "service": "电商智能运营中枢（真实数据版）",
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "erp": {"ok": erp_ok, "base_url": config.ERP["base_url"], "detail": erp_detail,
-                "health": erp_health, "user": (me or {}).get("name") or (me or {}).get("username"),
-                "role_name": (me or {}).get("role_name"), "cache": ds.cache_info()},
+        # §12.3：健康检查不暴露内部地址、账号、数据库路径、代理/超时等内部配置
+        "erp": {"ok": erp_ok, "detail": None if erp_ok else "ERP 接口暂不可用"},
         "llm_enabled": config.llm_enabled(), "llm_model": config.LLM_CONFIG["model"] if config.llm_enabled() else None,
         "llm_provider": config.LLM_CONFIG.get("provider") if config.llm_enabled() else None,
-        "llm": llm_status, "crawlers": crawler_status, "tools": tool_status,
-        "state": {"chat_messages": msgs, "research_runs": runs, "state_db": str(config.STATE_DB_PATH)},
+        "llm": {"ok": llm_status.get("ok"), "enabled": llm_status.get("enabled"),
+                "provider": llm_status.get("provider"), "model": llm_status.get("model")},
+        "crawlers": crawler_status, "tools": tool_status,
+        "state": {"chat_messages": msgs, "research_runs": runs},
         "data_source": "ERP OpenAPI（只读）",
     }
 
@@ -62,4 +61,7 @@ def health_payload(version: str) -> dict[str, Any]:
 def llm_status_payload() -> dict[str, Any]:
     from shared.infrastructure import llm as llm_mod
 
-    return {"ok": True, **llm_mod.status()}
+    st = llm_mod.status()
+    # 不暴露 base_url、timeout 等内部配置（§12.3）
+    return {"ok": True, "enabled": st.get("enabled"), "provider": st.get("provider"),
+            "model": st.get("model"), "mode": st.get("mode")}

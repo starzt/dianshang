@@ -36,7 +36,6 @@ modules =
     contexts.supply_chain
     contexts.finance
     contexts.advertising
-    contexts.forecast
 
 [importlinter:contract:contexts-do-not-import-api]
 name = contexts-must-not-import-outer-layers
@@ -60,7 +59,6 @@ containers =
     contexts.supply_chain
     contexts.finance
     contexts.advertising
-    contexts.forecast
 
 [importlinter:contract:domain-no-db]
 name = domain-must-not-depend-on-database
@@ -71,7 +69,6 @@ source_modules =
     contexts.supply_chain.domain
     contexts.finance.domain
     contexts.advertising.domain
-    contexts.forecast.domain
 forbidden_modules =
     shared.infrastructure.database
 
@@ -84,6 +81,5 @@ source_modules =
     contexts.supply_chain.application
     contexts.finance.application
     contexts.advertising.application
-    contexts.forecast.application
 forbidden_modules =
     shared.infrastructure.database

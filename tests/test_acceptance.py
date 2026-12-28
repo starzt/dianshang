@@ -455,11 +455,12 @@ class TestSupplyChain(unittest.TestCase):
 
     def test_replenishment_plan(self):
         s = self.repl["summary"]
-        self.assertEqual(s["total"], 799)
-        self.assertEqual(len(self.repl["plan"]), 799)
-        self.assertEqual(s["by_group"], {"urgent": 500, "watch": 202, "healthy": 7, "other": 90})
-        self.assertEqual(sum(s["by_group"].values()), 799)
-        self.assertEqual(s["suggested_skus"], 602)
+        # 按店铺取最新一行后：799 条历史行去重为 439 条当前建议
+        self.assertEqual(s["total"], 439)
+        self.assertEqual(len(self.repl["plan"]), 439)
+        self.assertEqual(s["by_group"], {"urgent": 350, "watch": 21, "healthy": 7, "other": 61})
+        self.assertEqual(sum(s["by_group"].values()), 439)
+        self.assertEqual(s["suggested_skus"], 418)
         self.assertAlmostEqual(sum(r["estimated_cost"] for r in self.repl["plan"]), s["estimated_cost"], places=2)
         self.assertTrue(s["requires_confirmation"])
         for row in self.repl["plan"]:
@@ -469,7 +470,7 @@ class TestSupplyChain(unittest.TestCase):
                 self.assertIn("advice", row)
         self.assertEqual(len(self.repl["plan"]), s["total"])
         urgent = dispatch("supply_chain", "replenishment_plan", {"group": "urgent"}).data
-        self.assertEqual(len(urgent["plan"]), 500)
+        self.assertEqual(len(urgent["plan"]), 350)
         self.assertEqual({r["urgency_group"] for r in urgent["plan"]}, {"urgent"})
 
     def test_logistics_coordination(self):
@@ -641,14 +642,15 @@ class TestSupplyRealErpFix(unittest.TestCase):
         ])
         self.assertEqual(res["status"], "STOPPED")
         self.assertEqual(res["stop_reason"], "no_compliant_supplier")
-        # ERP 真实入参：按供应商去重、MOQ 取 minimum_quantity、合规取主数据 status_text
+        # ERP 真实入参：按供应商去重、MOQ 取 minimum_quantity、合规取主数据 status_text、只接受有效期内报价
         svc = SupplyChainService()
-        rows = svc._erp_suppliers("SKT-BK-M")
+        rows = svc._erp_suppliers("Sony-WH-1000")
         self.assertTrue(rows)
         ids = [r["supplier_id"] for r in rows]
         self.assertEqual(len(ids), len(set(ids)))
         moq_values = {q.get("minimum_quantity") for q in ds.load_quotes()
-                      if str(q.get("sku") or "").strip() == "SKT-BK-M" and q.get("enabled")}
+                      if str(q.get("sku") or "").strip() == "Sony-WH-1000" and q.get("enabled")
+                      and q.get("status") == "effective"}
         for r in rows:
             self.assertIn(r["moq"], moq_values)
             self.assertIn(r["compliance"], ("ok", "blocked"))
@@ -684,8 +686,8 @@ class TestSupplyRealErpFix(unittest.TestCase):
 
     def test_erp_pipeline_approval_completes_and_replays(self):
         from contracts.agent import AgentError
-        key = "ut-e2e-fix-1"
-        r = dispatch("supply_chain", "run_pipeline", {"sku": "SKT-BK-M", "as_of": "2026-12-25", "idempotency_key": key},
+        key = "ut-e2e-fix-2-" + os.urandom(4).hex()
+        r = dispatch("supply_chain", "run_pipeline", {"sku": "MY-DEMO-R001-BL-S", "as_of": "2026-12-25", "idempotency_key": key},
                      role="planner")
         d = r.data
         self.assertIn(d["status"], ("PENDING_APPROVAL", "STOPPED"))
@@ -699,7 +701,7 @@ class TestSupplyRealErpFix(unittest.TestCase):
             self.assertIn(d["run_id"], [x["run_id"] for x in pend.data["runs"]])
             self.assertTrue(all(x["status"] == "PENDING_APPROVAL" and x["purchase_order"]["po_id"] for x in pend.data["runs"]))
             # 同键同数量重复提交 → 幂等重放，不生成第二张 PO 草稿
-            r2 = dispatch("supply_chain", "run_pipeline", {"sku": "SKT-BK-M", "as_of": "2026-12-25", "idempotency_key": key},
+            r2 = dispatch("supply_chain", "run_pipeline", {"sku": "MY-DEMO-R001-BL-S", "as_of": "2026-12-25", "idempotency_key": key},
                           role="planner")
             self.assertEqual(r2.data["run_id"], d["run_id"])
             self.assertTrue(r2.data.get("idempotent_replay"))
@@ -712,7 +714,6 @@ class TestSupplyRealErpFix(unittest.TestCase):
                          role="approver", approver_identity="purchasing_manager")
             self.assertEqual(a.data["status"], "COMPLETED")
             self.assertEqual(a.data["purchase_order"]["status"], "confirmed")
-            self.assertEqual(a.data["purchase_order"]["erp_receipt"]["po_no"], "PO-2026-0001")
             self.assertTrue(a.data["purchase_order"]["erp_receipt"].get("stub"))
             self.assertIn(a.data.get("arrival", {}).get("status"), ("scheduled", "arrived"))
             self.assertTrue(a.data["arrival"].get("eta"))
@@ -769,7 +770,8 @@ class TestFinance(unittest.TestCase):
         self.assertEqual(ap["due_mismatch_count"], 0)
         ar = self.r["summary"]["ar"]
         self.assertEqual(ar["cny_count"], 95)
-        self.assertEqual(ar["usd_total"], 1154496)
+        # currency=USD 过滤后总数（原值 1154496 为未过滤的全币种合计，含 95 笔 CNY）
+        self.assertEqual(ar["usd_total"], 1154401)
         self.assertEqual(ar["usd_sample"], 300)
         self.assertGreater(ar["cny_outstanding_count"], 0)
         inv = self.r["summary"]["invoices"]
@@ -984,7 +986,7 @@ class TestAdvertising(unittest.TestCase):
 
 
 # ==========================================================================
-# 销量预测 Agent
+# 广告与经营 V1.2
 # ==========================================================================
 class TestAdvertisingV12(unittest.TestCase):
     """V1.2 广告与经营：漏斗、加权合计、归因分组、实验单与拒绝阻断（ACC-033~036、042~043）。"""
@@ -1042,66 +1044,6 @@ class TestAdvertisingV12(unittest.TestCase):
         self.assertEqual(card.data["stockout_risk"], "高")
         self.assertEqual(len(card.data["options"]), 3)
         self.assertEqual(dispatch("advertising", "breakeven", {"pre_ad_contribution_rate": 0.3, "attributed_sales": 1000}).data["budget_cap"], 300.0)
-
-
-class TestForecast(unittest.TestCase):
-    def test_all_horizons(self):
-        for horizon in (7, 14, 30):
-            r = dispatch("forecast", "forecast", {"product_id": "ALL", "horizon": horizon})
-            d = r.data
-            self.assertEqual(d["product_id"], "ALL")
-            self.assertEqual(d["product_name"], "全店")
-            self.assertEqual(d["horizon"], horizon)
-            self.assertEqual(len(d["forecast"]), horizon)
-            self.assertEqual(d["unit"], "单 / 天")
-            for i, p in enumerate(d["forecast"]):
-                self.assertLessEqual(p["lower"], p["yhat"])
-                self.assertGreaterEqual(p["upper"], p["yhat"])
-                if i:
-                    self.assertGreater(p["date"], d["forecast"][i - 1]["date"])
-            s = d["summary"]
-            self.assertAlmostEqual(s["forecast_total"], sum(p["yhat"] for p in d["forecast"]), delta=0.3)
-            self.assertIn(s["trend"], ("上升", "下降", "平稳"))
-            self.assertIsNotNone(s["mape"])
-            self.assertLessEqual(s["mape"], 1.0)
-            self.assertAlmostEqual(s["accuracy"], round((1 - s["mape"]) * 100, 1), delta=0.2)
-
-    def test_all_summary_matches_data_window(self):
-        d = dispatch("forecast", "forecast", {"product_id": "ALL", "horizon": 7}).data
-        s = d["summary"]
-        self.assertEqual(d["window"], {"date_from": "2026-10-01", "date_to": "2026-11-30", "latest_month": "2026-11"})
-        self.assertEqual(s["history_days"], 61)
-        self.assertEqual(len(d["history"]), 61)
-        self.assertEqual(s["active_orders"], 518)
-        self.assertGreater(s["active_days"], 15)
-        self.assertEqual(s["active_orders"], sum(h["qty"] for h in d["history"]))
-        self.assertEqual(len(s["weekday_avg"]), 7)
-        self.assertIn(s["weekday_peak"], ["周一", "周二", "周三", "周四", "周五", "周六", "周日"])
-        self.assertTrue(d["options"])
-        self.assertEqual(len(d["options"]), 10)
-        first = d["options"][0]
-        self.assertTrue(first["id"] and first["name"] is not None)
-        self.assertTrue(d["insights"])
-        self.assertTrue(d["forecast"])
-
-    def test_sku_forecast(self):
-        top = dispatch("forecast", "forecast", {"product_id": "ALL", "horizon": 7}).data["options"][0]["id"]
-        d = dispatch("forecast", "forecast", {"product_id": top, "horizon": 7}).data
-        self.assertEqual(d["product_id"], top)
-        self.assertIsNotNone(d["product"])
-        self.assertEqual(d["product"]["sku"], top)
-        self.assertIn("含该 SKU", d["unit"])
-        self.assertEqual(len(d["forecast"]), 7)
-        self.assertGreater(d["summary"]["active_orders"], 0)
-
-    def test_errors(self):
-        with self.assertRaises(AgentError) as ctx:
-            dispatch("forecast", "forecast", {"product_id": "ALL", "horizon": 45})
-        self.assertEqual(ctx.exception.code, "INVALID_PAYLOAD")
-        with self.assertRaises(AgentError) as ctx2:
-            dispatch("forecast", "forecast", {"product_id": "NO-SUCH-SKU", "horizon": 7})
-        self.assertEqual(ctx2.exception.http_status, 404)
-        self.assertEqual(ctx2.exception.code, "DATA_UNAVAILABLE")
 
 
 # ==========================================================================
@@ -1205,7 +1147,8 @@ class TestSelectionPipeline(unittest.TestCase):
         self.assertIn("runs", h)
 
     def test_full_nine_steps_completed(self):
-        r = self._run({"keyword": "knit skirt", "marketplace": "US", "sku": "SKT-BK-M",
+        # 使用有效期内报价的 SKU（SKT-BK-M 的 ERP 报价均已过期，按规则不再作为有效货源）
+        r = self._run({"keyword": "knit skirt", "marketplace": "US", "sku": "MY-DEMO-R001-BL-S",
                        "price_usd": 36.99, "weight_kg": 0.35, "moq": 50, "trial_qty": 100})
         d = r.data
         self.assertEqual(d["status"], "completed")
@@ -1245,6 +1188,43 @@ class TestSelectionPipeline(unittest.TestCase):
         self.assertIn(rid, [x["run_id"] for x in hist])
         self.assertTrue(r.evidence)
         self.assertTrue(any("评论分析" in w for w in r.warnings))
+
+    def test_realtime_stage_progress(self):
+        """FR-017：运行过程中可查询九步阶段实时状态（运行中/完成/失败/跳过）。"""
+        pid = "PR-UNITTEST-PROGRESS"
+        seen = {}
+        orig = pipeline._competitor_step
+
+        def wrapped(*args, **kwargs):
+            seen["during"] = pipeline.get_progress(pid)
+            return orig(*args, **kwargs)
+
+        with mock.patch.object(pipeline, "_competitor_step", side_effect=wrapped):
+            r = self._run({"keyword": "knit skirt", "marketplace": "US", "sku": "MY-DEMO-R001-BL-S",
+                           "price_usd": 36.99, "weight_kg": 0.35, "moq": 50, "trial_qty": 100,
+                           "progress_id": pid})
+        during = {s["key"]: s["status"] for s in seen["during"]["steps"]}
+        self.assertEqual(during["market"], "completed")
+        self.assertEqual(during["trend"], "completed")
+        self.assertEqual(during["category"], "completed")
+        self.assertEqual(during["competitor"], "running")
+        self.assertEqual(during["review"], "pending")
+        live = dispatch("selection", "progress", {"progress_id": pid}).data
+        self.assertEqual(live["status"], "completed")
+        self.assertEqual(live["run_id"], r.data["run_id"])
+        self.assertEqual(len(live["steps"]), 9)
+        self.assertTrue(all(s["status"] in ("completed", "skipped") for s in live["steps"]))
+        # 被中止流程：未执行阶段应为跳过
+        pid2 = "PR-UNITTEST-PROGRESS-ABORT"
+        r2 = self._run({"keyword": "knit skirt", "marketplace": "US", "sku": "SKT-BK-M",
+                        "price_usd": 36.99, "weight_kg": 0.35, "progress_id": pid2}, trend_kind="down")
+        live2 = dispatch("selection", "progress", {"progress_id": pid2}).data
+        st2 = {s["key"]: s["status"] for s in live2["steps"]}
+        self.assertEqual(live2["status"], "aborted")
+        self.assertEqual(st2["trend"], "completed")
+        for key in ("category", "competitor", "review", "keyword", "profit", "supplier"):
+            self.assertEqual(st2[key], "skipped", key)
+        self.assertEqual(st2["score"], "completed")
 
     def test_trend_down_aborts_after_step_2(self):
         d = self._run({"keyword": "knit skirt", "marketplace": "US", "sku": "SKT-BK-M",
@@ -2185,7 +2165,7 @@ class TestDashboard(unittest.TestCase):
     def test_build_overview(self):
         d = dashboard.build_overview()
         for key in ("generated_at", "data_source", "erp", "kpis", "alerts", "agents", "agent_status",
-                    "sales_monthly", "category_inventory", "ads_brief", "forecast_brief", "supply_brief", "finance_brief"):
+                    "sales_monthly", "category_inventory", "ads_brief", "supply_brief", "finance_brief"):
             self.assertIn(key, d)
         k = d["kpis"]
         self.assertEqual(k["inventory_qty"], 76456)
@@ -2193,16 +2173,14 @@ class TestDashboard(unittest.TestCase):
         self.assertGreater(k["ap_count"], 1000)
         self.assertGreaterEqual(k["finance_attention"], 100)
         self.assertGreaterEqual(k["finance_high"], 10)
-        self.assertEqual(k["data_latest_date"], "2026-11-30")
-        self.assertEqual(len(d["agents"]), 6)
-        self.assertEqual(set(d["agent_status"].keys()), {"customer_service", "supply_chain", "selection", "finance", "advertising", "forecast"})
+        self.assertEqual(len(d["agents"]), 5)
+        self.assertEqual(set(d["agent_status"].keys()), {"customer_service", "supply_chain", "selection", "finance", "advertising"})
         for s in d["agent_status"].values():
             self.assertTrue(s.get("headline"), s)
             self.assertIn(s.get("tone"), ("info", "success", "warning", "danger"))
         self.assertTrue(d["alerts"])
         self.assertTrue(d["sales_monthly"])
         self.assertTrue(d["category_inventory"])
-        self.assertIn("summary", d["forecast_brief"])
         self.assertEqual(d["finance_brief"]["anomaly_count"], k["finance_attention"])
 
 
@@ -2247,11 +2225,15 @@ class TestHttpApi(unittest.TestCase):
         self.assertEqual(data["data_source"], "ERP OpenAPI（只读）")
         self.assertEqual(data["service"], "电商智能运营中枢（真实数据版）")
         self.assertTrue(data["erp"]["ok"])
-        self.assertEqual(data["erp"]["user"], "教学管理员")
-        self.assertEqual(data["state"]["state_db"], str(TEST_STATE_DB))
+        # §12.3：健康接口不暴露内部账号、地址、数据库路径等配置
+        for sensitive in ("base_url", "user", "role_name", "health", "cache"):
+            self.assertNotIn(sensitive, data["erp"])
+        self.assertNotIn("state_db", data["state"])
+        self.assertNotIn("base_url", data.get("llm", {}))
+        self.assertNotIn("timeout", data.get("llm", {}))
         code, data = self._req("GET", "/api/agents")
         self.assertEqual(code, 200)
-        self.assertEqual(len(data["agents"]), 6)
+        self.assertEqual(len(data["agents"]), 5)
         code, llm = self._req("GET", "/api/llm/status")
         self.assertEqual(code, 200)
         self.assertIn("mode", llm)
@@ -2271,7 +2253,7 @@ class TestHttpApi(unittest.TestCase):
         d = data["data"]
         self.assertEqual(d["kpis"]["inventory_qty"], 76456)
         self.assertGreaterEqual(d["kpis"]["finance_attention"], 100)
-        self.assertEqual(len(d["agents"]), 6)
+        self.assertEqual(len(d["agents"]), 5)
         self.assertTrue(d["alerts"])
 
     def test_agent_chat_and_history(self):

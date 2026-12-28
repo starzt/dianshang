@@ -1,8 +1,8 @@
 # 电商智能运营中枢 · 跨境电商 Agent 平台（V1.2 对齐 · 真实 ERP 数据版）
 
-> 依据《跨境电商 Agent 平台需求规格说明书 V1.2》（`00_跨境电商 Agent 平台需求规格说明书.md`）改造：**五个标准模块 + 销量预测附加模块**，P0 核心需求与 ACC-001~046 全部验收通过。业务页面继续走 ERP 只读真实接口；文档中的课堂基准 / 金样仅作为确定性规则模块的单元测试与验收基准，不作为 Web 业务数据。
+> 依据《跨境电商 Agent 平台需求规格说明书 V1.2》（`00_跨境电商 Agent 平台需求规格说明书.md`）改造：**五个标准模块**，P0 核心需求与 ACC-001~046 全部验收通过。业务页面继续走 ERP 只读真实接口；文档中的课堂基准 / 金样仅作为确定性规则模块的单元测试与验收基准，不作为 Web 业务数据。
 
-基于 ERP OpenAPI 真实数据构建的电商运营智能体项目：**智能售后客服、智能供应链、选品分析、财务对账、广告经营、销量预测** 六个 Agent 统一接入同一个只读数据层，配套运营总览看板、验收评测体系与原生 Web 控制台。
+基于 ERP OpenAPI 真实数据构建的电商运营智能体项目：**智能售后客服、智能供应链、选品分析、财务对账、广告经营** 五个 Agent 统一接入同一个只读数据层，配套运营总览看板、验收评测体系与原生 Web 控制台。
 
 > 本项目不含任何模拟业务数据：**所有业务数字都来自 ERP 接口（只读，不修改任何接口数据）**；本地仅保存应用状态（客服会话、验收记录、选品调研快照）与接口响应缓存。选品调研的外部数据（Amazon 搜索、Google Trends）由爬虫实时获取，失败时按业务流程如实降级，不编造。
 >
@@ -17,7 +17,7 @@
 ### 1. 环境要求
 
 - Python 3.10+（已在 Python 3.13 验证）
-- 核心服务（后端 / 前端 / 六个 Agent / ERP 只读客户端）**仅用标准库**，零第三方依赖即可启动
+- 核心服务（后端 / 前端 / 五个 Agent / ERP 只读客户端）**仅用标准库**，零第三方依赖即可启动
 - 可选安装 `requirements.txt` 中的爬虫依赖（`httpx`、`beautifulsoup4`、`pytrends`、`numpy`），用于选品调研的 Amazon 搜索与 Google Trends；未安装时对应阶段自动降级
 - 大模型增强使用 OpenAI 兼容协议（标准库 urllib 调用）：系统环境已有 `DEEPSEEK_API_KEY` 时自动启用 `deepseek-chat`，无需额外安装依赖
 
@@ -76,7 +76,7 @@ dianshang/
 │   ├── main.py                   # ApiHandler + create_server（标准库 ThreadingHTTPServer）
 │   └── routes/                   # health / agents / overview / chat / acceptance / research / refresh / static
 ├── composition/                  # 跨上下文装配与读模型
-│   ├── registry.py               # Agent 注册中心：装载六个上下文 interface.agent，统一 dispatch/list_agents
+│   ├── registry.py               # Agent 注册中心：装载五个上下文 interface.agent，统一 dispatch/list_agents
 │   ├── overview.py               # 运营总览（跨上下文聚合，供 /api/overview）
 │   └── acceptance.py             # 客服验收评测引擎（18 条用例 + 探针 + 基座对比）
 ├── contracts/                    # 跨上下文契约
@@ -84,7 +84,7 @@ dianshang/
 ├── shared/                       # 共享层（叶子，不依赖上下文）
 │   ├── common/                   # guardrails（业务护栏）、textutil（分句/去重/截断）
 │   └── infrastructure/           # config / erp（只读客户端）/ datasets（真实数据聚合）/ database（状态库）/ llm
-├── contexts/                     # 六个限界上下文，每个含 domain / application / infrastructure / interface
+├── contexts/                     # 五个限界上下文，每个含 domain / application / infrastructure / interface
 │   ├── customer_service/         # 客服、退货与合规知识
 │   │   ├── domain/               # rma.py（RMA/四数字/根因/3C 分流）、knowledge.py（切片/适用性/引用/预审）
 │   │   ├── application/          # chat.py（六类场景应答/护栏/LLM 一致性校验）
@@ -105,16 +105,11 @@ dianshang/
 │   │   ├── application/service.py
 │   │   ├── infrastructure/repository.py
 │   │   └── interface/agent.py    # FinanceAgent
-│   ├── advertising/              # 广告与经营
-│   │   ├── domain/metrics.py     # 漏斗指标/加权合计/分组/诊断/实验单/拒绝阻断
-│   │   ├── application/service.py
-│   │   ├── infrastructure/repository.py
-│   │   └── interface/agent.py    # AdvertisingAgent
-│   └── forecast/                 # 销量预测（附加）
-│       ├── domain/model.py       # 周内因子/EW 水平/动量/预测区间
+│   └── advertising/              # 广告与经营
+│       ├── domain/metrics.py     # 漏斗指标/加权合计/分组/诊断/实验单/拒绝阻断
 │       ├── application/service.py
 │       ├── infrastructure/repository.py
-│       └── interface/agent.py    # ForecastAgent
+│       └── interface/agent.py    # AdvertisingAgent
 ├── web/                          # 原生 SPA 控制台（无需构建）
 ├── tests/                        # test_acceptance.py（107 项功能测试）+ test_architecture.py（6 项架构约束）
 ├── scripts/                      # accept_v12.py / test_ecommerce_model.py / research_cli.py
@@ -128,16 +123,16 @@ dianshang/
 **依赖规则（`tests/test_architecture.py` 零依赖 AST 校验，`.importlinter` 同步声明）**
 
 1. `shared` 为叶子层，不依赖 `api/composition/contracts/contexts`；`contracts` 不依赖 `api/composition/contexts`；
-2. 六个限界上下文**彼此独立**（`contexts.<A>` 不得导入 `contexts.<B>`），且不得依赖 `api/composition`；
+2. 五个限界上下文**彼此独立**（`contexts.<A>` 不得导入 `contexts.<B>`），且不得依赖 `api/composition`；
 3. 每上下文严格 `interface → application → domain`：domain 不依赖 application/interface/infrastructure；application 不依赖 interface；
 4. domain/application 不直接访问 `shared.infrastructure.database`（状态库只能由 infrastructure 适配器访问）；
 5. 每个上下文都有 `domain/application/infrastructure/interface` 四层与 `interface/agent.py`，并注册到 `composition.registry`。
 
 ---
 
-## 三、五个标准模块 + 附加预测与真实数据口径
+## 三、五个标准模块与真实数据口径
 
-按 V1.2 文档，五个并列模块为：**选品调研 Agent、供应链计划 Agent、利润与对账 Agent、广告与经营 Agent、客服、退货与合规知识 Agent**；按用户要求保留「销量预测 Agent」作为附加统计模块（V1.2 明确不包含需求预测，页面已注明非机器学习预测）。
+五个并列模块为：**选品调研 Agent、供应链计划 Agent、利润与对账 Agent、广告与经营 Agent、客服、退货与合规知识 Agent**。
 
 统一输入 / 输出契约：
 
@@ -152,11 +147,10 @@ dianshang/
 | **选品分析** `selection` | `ask` / `research` / `history` / `get_run` / `options` | **问答窗口入口 `ask`**：自然语言解析（`contexts/selection/domain/query_parser.py`）识别关键词、站点、SKU、售价(USD)、成本(CNY)、重量、MOQ、试销数量、头程运费与时间范围，进入九步调研；缺信息主动追问并保留已解析参数；「售价改成 32 美元再算一次」等沿用上一轮参数重跑；「为什么趋势分这么低？」等基于当前报告确定性回答。外部 Amazon / Google Trends + ERP `products`、`suppliers`、`supplier-quotes`、`inventory`、`exchange-rates`（USD→CNY=7.12）；`research` 保留显式参数入口兼容程序化调用。 |
 | **财务对账** `finance` | `reconcile` / `order_check` | 应付 `accounts-payable` 全量 1,565 笔 ↔ 采购单逐笔勾稽；应收 CNY 全量 95 笔（USD 共 1,154,496 笔，按 300 笔抽样并明示抽样局限）；商业发票 547 张；汇率（USD→CNY=7.12；历史汇率抽样缺失率 100%）；销售报表。当前识别需关注事项 **117 项**（高 14 / 中 83 / 低 20）：已完成采购单仍有应付余额 83、发票未确认/已作废 20、已驳回采购单仍有应付余额 14；另标注 540 笔 `legacy_unverified` 凭证未验证。`order_check` 支持销售订单号或采购单号，核对金额、状态、余额勾稽、凭证、应收/应付与退货状态一致性。 |
 | **广告经营** `advertising` | `overview` / `strategy` / `budget_plan` | `ad-report` 全量广告汇总（花费 `$5,531,217.81`、归因销售 `$23,050,749.15`、ACOS `24.00%`、ROAS `4.17`、60 个月度期间、22,333 条来源记录）+ `ad-traffic` 按月关键词×活动明细（2026-09 共 720 条：360 个活动、8 个关键词，花费 `$44,341.32`、归因销售 `$184,755.25`）。明细中各活动 ACOS/ROAS 高度一致时如实提示；预算分配按效率系数加权 + 加预算边际递减测算，不自动修改广告平台。活动表现展示全部 360 个活动（按花费降序），支持分页浏览（默认 20 条/页，可选 20/50/100，页码窗口 + 上一页/下一页，切换月份自动回到第 1 页）。 |
-| **销量预测** `forecast` | `forecast` | `sales-orders` 最近两个有数据月份（当前窗口 `2026-10-01 ~ 2026-11-30`，61 天、518 笔有效订单，已剔除取消单）的日订单量。模型：近 14 天指数加权水平 × 周内因子 × 近期动量（±20% 截断），80% 预测区间，回测最近 14 天给出 MAPE / 准确度 / 置信度。当前数据下全店未来 7 天日均约 4.5 单、趋势「下降」、置信度「低」（窗口内订单呈脉冲式，回测误差高并如实提示）。 |
 
 ### 运营总览（`/api/overview`）
 
-聚合真实 KPI（在册 SKU 516、库存 76,456 件 / 可用 56,805 件、库存货值约 547.6 万元、紧急补货 186、对账关注 117 项、全量 ROAS 4.17、7 天预测日均 4.5 单）、月度订单趋势、品类库存货值、六个 Agent 状态、待处理事项与最近选品调研。
+聚合真实 KPI（在册 SKU 516、库存 76,456 件 / 可用 56,805 件、库存货值约 547.6 万元、紧急补货 186、对账关注 117 项、全量 ROAS 4.17）、月度订单趋势、品类库存货值、五个 Agent 状态、待处理事项与最近选品调研。
 
 ### 大模型增强（自动接入 + 护栏 + 一致性校验）
 
@@ -230,7 +224,7 @@ dianshang/
 
 - **11 类角色**：卖家/运营、计划员、采购员、查看者、审批人（采购经理 / 财务 / 负责人子身份）、财务、广告运营、客服专员、产品安全/合规负责人、管理员、维护人员；角色目录与动作权限矩阵定义在 `shared/infrastructure/access_control.py`。
 - **无登录身份**：前端顶部角色切换器（+ 审批人子身份下拉）保存于 localStorage，每次请求携带 `X-Role`、`X-Approver-Identity`；未携带时取 `DEFAULT_ROLE` 环境变量（默认 `admin`）。
-- **权限口径**：所有角色全模块只读可见（`read`）；`ask/research/tool` 等选品动作仅卖家/运营；供应链 `plan/run` 计划员+采购员、`resume` 仅计划员、`approve` 仅审批人；财务复核/争议证据仅财务；广告实验单广告运营、L2 审批审批人；客服草稿/RMA 客服专员、3C 与合规预审安全合规负责人；62 个 Agent 动作全部映射，未映射动作默认拒绝（管理员除外），越权统一 403 `FORBIDDEN`。
+- **权限口径**：所有角色全模块只读可见（`read`）；`ask/research/tool` 等选品动作仅卖家/运营；供应链 `plan/run` 计划员+采购员、`resume` 仅计划员、`approve` 仅审批人；财务复核/争议证据仅财务；广告实验单广告运营、L2 审批审批人；客服草稿/RMA 客服专员、3C 与合规预审安全合规负责人；61 个 Agent 动作全部映射，未映射动作默认拒绝（管理员除外），越权统一 403 `FORBIDDEN`。
 - **管理员配置面板**：`GET/POST /api/admin/config`（仅管理员）热更新 15 项安全配置（利润目标、模型、默认站点/时间范围、缓存与爬虫/Trends 参数、默认策略版本）并持久化 `data/runtime_config.json`；API Key 仅展示是否配置/来源/`***`，任何写入被 400 拒绝。
 - **维护人员面板**：`GET /api/maintenance/status` 与 `POST /api/maintenance/actions`（维护人员/管理员）支持查看运行状态/缓存/工具清单、清理爬虫/ERP/全部缓存、切换默认策略版本、维护类配置热更新（维护人员不可改利润目标等管理项）。
 - **审批身份**：审批人调用 `supply_chain.approve_order` 时注入子身份 actor（采购经理/财务/负责人）参与审批链校验；`advertising.approve_experiment` 记录审批人子身份并维护 `PENDING_APPROVAL → APPROVED/REJECTED` 状态。
@@ -245,7 +239,7 @@ dianshang/
 | GET | `/api/health` | 服务状态 + ERP 连通性 + 账号 + 缓存与状态库计数 |
 | GET | `/api/llm/status` | 大模型增强是否启用 |
 | GET | `/api/roles` | 用户角色目录、动作权限矩阵、审批子身份与 §5.2 用户关系流程（公开） |
-| GET | `/api/agents` | 六个 Agent 清单与动作 |
+| GET | `/api/agents` | 五个 Agent 清单与动作 |
 | GET | `/api/overview` | 运营总览（真实数据聚合） |
 | GET | `/api/chat/history?session_id=` | 客服会话历史 |
 | GET | `/api/acceptance/last` | 最近一次验收结果 |
@@ -295,11 +289,11 @@ python -m unittest discover -s tests -v
 python scripts/accept_v12.py       # V1.2 需求验收 ACC-001~046：46/46 通过
 ```
 
-覆盖：护栏与文本清洗、ERP 只读保护与白名单、缓存、数据集口径（库存 76,456 件等）、五个标准模块 + 附加预测的正常/边界/降级分支、V1.2 金样（补货 230→240、SUP-B、PO-2026-0001、利润桥 300/35.29%、汇率 1400÷7、多 SKU 82.73%、漏斗 2%/0.5/10%/12.5%/8、加权 14.71%、退货率 5%/50%/未知、3C 安全升级、引用核验与规则过滤）、意图识别/路由/单工具/报告、大模型配置解析与状态接口、大模型输出一致性校验、大模型润色采用与失败回退（mock）、选品问答自然语言解析与参数微调、九步流程（固定桩模拟 Amazon/Trends：正常完成、趋势下行终止、低毛利终止、外部全失败降级、ERP 替代样本）、18 条客服验收、总览聚合、HTTP API（含错误格式、静态资源、验收运行、软刷新）。当前全部通过（大模型开启时耗时约 1 分钟，主要为 DeepSeek 调用）。
+覆盖：护栏与文本清洗、ERP 只读保护与白名单、缓存、数据集口径（库存 76,456 件等）、五个标准模块的正常/边界/降级分支、V1.2 金样（补货 230→240、SUP-B、PO-2026-0001、利润桥 300/35.29%、汇率 1400÷7、多 SKU 82.73%、漏斗 2%/0.5/10%/12.5%/8、加权 14.71%、退货率 5%/50%/未知、3C 安全升级、引用核验与规则过滤）、意图识别/路由/单工具/报告、大模型配置解析与状态接口、大模型输出一致性校验、大模型润色采用与失败回退（mock）、选品问答自然语言解析与参数微调、九步流程（固定桩模拟 Amazon/Trends：正常完成、趋势下行终止、低毛利终止、外部全失败降级、ERP 替代样本）、18 条客服验收、总览聚合、HTTP API（含错误格式、静态资源、验收运行、软刷新）。当前全部通过（大模型开启时耗时约 1 分钟，主要为 DeepSeek 调用）。
 
 ### 3. 前端巡检
 
-原生 SPA 的 8 个页面（运营总览、智能售后客服、智能供应链、选品分析、财务对账、广告经营、销量预测、验收测试）已通过无头浏览器端到端巡检：真实 KPI 渲染、客服多轮与 ERP 故障演练、供应链三个页签、**选品问答窗口（欢迎示例 → 提问进入九步 → 报告追问 → 新对话 → 缺信息追问补全 → 参数微调重跑 → 历史报告加载）**、单笔核对、广告月份切换与预算测算、预测 14 天与 SKU 切换、验收重跑、软刷新，全程无 JS 异常与 4xx/5xx 请求。
+原生 SPA 的 7 个页面（运营总览、智能售后客服、智能供应链、选品分析、财务对账、广告经营、验收测试）已通过无头浏览器端到端巡检：真实 KPI 渲染、客服多轮与 ERP 故障演练、供应链三个页签、**选品问答窗口（欢迎示例 → 提问进入九步 → 报告追问 → 新对话 → 缺信息追问补全 → 参数微调重跑 → 历史报告加载）**、单笔核对、广告月份切换与预算测算、验收重跑、软刷新，全程无 JS 异常与 4xx/5xx 请求。
 
 ---
 
@@ -339,7 +333,6 @@ python scripts/accept_v12.py       # V1.2 需求验收 ACC-001~046：46/46 通�
    - 广告明细中各活动 ACOS/ROAS 高度一致（约 24% / 4.17），策略动作全部落入「健康·保持投放」，界面已提示该口径限制；
    - 应收 USD 共 1,154,496 笔，Agent 只做 300 笔抽样并明确标注；
    - 历史汇率抽样缺少 `rate` 字段（缺失率 100%）已在对账中提示；
-   - 预测窗口内订单呈脉冲式（9 月高峰后回落），回测 MAPE 偏高导致置信度「低」并提示人工修正；
    - 采购单/应付存在 540 笔凭证未验证、83 笔已完成采购单仍有余额、14 笔已驳回采购单仍有应付余额、20 张发票未确认/已作废，均列为需人工核对事项。
 4. **外部网络依赖**：Amazon 页面可能限流/返回验证码，Google Trends 在受限网络下可能超时；两者均不会阻塞或中断九步流程。
 5. **ERP 接口限制**：部分接口 `limit>100` 返回 400，客户端已自动降档；AR/AP 过滤参数有限（仅 `order_sn`、`currency`）且大范围查询可能 503；`ad-traffic` 仅支持 `dimension=keywords`、`view=summary`、`campaign_id`、`date_from/date_to`；`sales-report` 利润类指标当前缺逐单明细，财务 Agent 仅展示口径并标注缺口。

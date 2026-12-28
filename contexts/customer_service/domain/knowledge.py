@@ -7,13 +7,18 @@ import json
 import re
 from typing import Any
 
+from shared.infrastructure import config
+
 
 def make_slice(source: str, section: str, title: str, text: str, version: str, status: str,
                effective_from: str | None = None, effective_to: str | None = None,
                region: str = "US", category: str = "default", role: str = "student",
                platform: str = "amazon") -> dict[str, Any]:
-    """FR-077：规则正文与适用范围、表格列头、脚注、例外条件随片保存，不拆散。"""
-    raw = f"{source}|{section}|{version}|{text}"
+    """FR-077：规则正文与适用范围、表格列头、脚注、例外条件随片保存，不拆散；哈希覆盖完整元数据。"""
+    raw = json.dumps({"source": source, "section": section, "title": title, "text": text, "version": version,
+                      "status": status, "effective_from": effective_from, "effective_to": effective_to,
+                      "region": region, "category": category, "role": role, "platform": platform},
+                     ensure_ascii=False, sort_keys=True)
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     return {"id": f"{source}#{section}#{version}", "source": source, "section": section, "title": title, "text": text,
             "version": version, "status": status, "effective_from": effective_from,
@@ -32,11 +37,16 @@ def _valid_date(value: Any) -> bool:
         return False
 
 
+def _today_str(as_of: str | None) -> str:
+    return str(as_of or config.today().isoformat())
+
+
 def rule_applicability(rule: dict[str, Any], platform: str = "amazon", region: str = "US",
-                       category: str = "default", as_of: str = "2026-12-24", role: str = "student") -> dict[str, Any]:
+                       category: str = "default", as_of: str | None = None, role: str = "student") -> dict[str, Any]:
     """FR-078 / BR-007：published + 当前生效 + 范围匹配 + 版本来源可核验；否则 needs_review。"""
     def no(reason: str) -> dict[str, Any]:
         return {"applicable": False, "status": "needs_review", "reason": reason}
+    as_of = _today_str(as_of)
     status = str(rule.get("status") or "").strip().lower()
     if status != "published":
         return no(f"状态为「{status or '缺失'}」，不是 published，不可作为可用规则")
@@ -73,8 +83,12 @@ def detect_conflicts(rules: list[dict[str, Any]]) -> dict[str, Any]:
         conflicts.append(f"地区混用：{sorted(regions)}")
     if len(cats) > 1:
         conflicts.append(f"类目混用：{sorted(cats)}")
-    if len(versions) > 1:
-        conflicts.append(f"版本冲突：{sorted(versions)}")
+    by_topic: dict[tuple[str, str], set[str]] = {}
+    for r in rules or []:
+        by_topic.setdefault((str(r.get("source") or ""), str(r.get("section") or "")), set()).add(str(r.get("version") or ""))
+    for (src, sec), vs in by_topic.items():
+        if len(vs) > 1:
+            conflicts.append(f"版本冲突：{src}#{sec} {sorted(vs)}")
     if "draft" in statuses and "published" in statuses:
         conflicts.append("同主题同时存在 draft 与 published")
     if "withdrawn" in statuses:
@@ -99,8 +113,9 @@ def detect_conflicts(rules: list[dict[str, Any]]) -> dict[str, Any]:
 
 def search_hits(query: str, slices: list[dict[str, Any]], role: str = "student", limit: int = 5,
                 platform: str = "amazon", region: str = "US", category: str = "default",
-                as_of: str = "2026-12-24") -> dict[str, Any]:
+                as_of: str | None = None) -> dict[str, Any]:
     """FR-080：字段标识符精确匹配 + 业务语义召回合并，再按权限与适用性过滤。"""
+    as_of = _today_str(as_of)
     q = (query or "").strip().lower()
     exact = bool(re.search(r"[a-z_]*_[a-z_]+", q)) or bool(re.fullmatch(r"[a-z_]{4,}", q))
     scored = []
@@ -113,6 +128,12 @@ def search_hits(query: str, slices: list[dict[str, Any]], role: str = "student",
             score = 0.99 if q in text else 0.0
         else:
             toks = [t for t in re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{3,}", q)]
+            # 中文无空格长句按 2 字词片补充召回（避免整句被当成单个 token）
+            expanded = []
+            for t in toks:
+                if re.fullmatch(r"[\u4e00-\u9fff]+", t) and len(t) > 2:
+                    expanded.extend(t[i:i + 2] for i in range(len(t) - 1))
+            toks = list(dict.fromkeys(toks + expanded))
             hits = sum(1 for t in toks if t in text)
             score = round(min(0.95, hits / max(len(toks), 1)), 3) if toks else 0.0
         raw_exact = 1.0 if q and q in text else 0.0
@@ -120,19 +141,28 @@ def search_hits(query: str, slices: list[dict[str, Any]], role: str = "student",
             scored.append({**s, "id": s.get("id") or f"{s.get('source')}#{s.get('section')}#{s.get('version')}",
                            "score": max(score, raw_exact), "match_type": "exact_identifier" if exact else "semantic"})
     scored.sort(key=lambda x: -x["score"])
+    # 先按权限/适用性过滤再截断 limit，避免排序靠前的 draft/无权切片挤掉合法规则
     applicable, filtered = [], []
-    for h in scored[: max(limit * 3, 10)]:
+    for h in scored:
         ap = rule_applicability(h, platform=platform, region=region, category=category, as_of=as_of, role=role)
         if ap["applicable"]:
             applicable.append({**h, "applicability": ap["reason"]})
         else:
             filtered.append({"source": h.get("source"), "section": h.get("section"), "reason": ap["reason"]})
-    return {"status": "ok", "mode": "exact_identifier" if exact else "semantic",
-            "hits": applicable[:limit], "filtered": filtered,
-            "note": "score 为向量/关键词相似度，不是答案正确率；角色由服务端密钥判定，客户端 JSON 参数不能提权"}
+    hits_out = applicable[:limit]
+    conflicts = detect_conflicts(hits_out)["conflicts"] if hits_out else []
+    status_out = "needs_review" if conflicts else "ok"
+    if conflicts:
+        filtered.append({"reason": "规则冲突，停止自动建议并转人工：" + "；".join(conflicts)})
+        hits_out = []
+    return {"status": status_out, "mode": "exact_identifier" if exact else "semantic",
+            "hits": hits_out, "filtered": filtered, "conflicts": conflicts, "as_of": as_of,
+            "note": "score 为关键词相似度，不是答案正确率；角色由服务端密钥判定，客户端 JSON 参数不能提权"}
 
 
-_OVERCLAIM = ("已批准", "保证到账", "无条件退款", "已退款", "一定赔偿", "保证明天", "已到账", "平台错误")
+_OVERCLAIM = ("已批准", "保证到账", "无条件退款", "已退款", "一定赔偿", "保证明天", "已到账", "平台错误",
+              "全额退款", "免费换新", "无条件退换", "包邮", "保证满意", "退款已完成", "已完成退款",
+              "立刻退款", "马上退款")
 _OVERCLAIM_RE = re.compile(r"已.{0,4}(退款|到账|批准)|保证.{0,6}(到账|送达|退款)|一定.{0,4}(到账|赔偿|退款)|无条件退款")
 
 
@@ -153,16 +183,31 @@ def verify_citation(claim: str, source: str, section: str, quoted_text: str,
                 "reason": "引用原文片段在命中文本中不存在"}
     over = [w for w in _OVERCLAIM if w in (claim or "")]
     over += [m.group(0) for m in _OVERCLAIM_RE.finditer(claim or "")]
-    if over and not any(w in hit_text for w in over):
+    quote = str(quoted_text or "")
+    claim_text = str(claim or "")
+    if over and not any(w in quote for w in over):
         return {**base, "supported": False, "support_status": "unsupported_overclaim",
                 "reason": f"引用原文不蕴含结论中的「{'、'.join(dict.fromkeys(over))}」；超过引用支持范围"}
+    # FR-081 要素覆盖校验：结论中的动作/条件/时限要素必须能在引用原文中找到依据
+    for element in ("申请", "审核", "退款", "退货", "发货", "签收", "到货", "原路", "运费", "质量", "保修", "无理由", "拒绝", "取消"):
+        if element in claim_text and element not in quote:
+            return {**base, "supported": False, "support_status": "unsupported_claim_element",
+                    "reason": f"引用原文未覆盖结论要素「{element}」，文档存在不等于支持该结论"}
+    quote_norm = quote.replace(" ", "")
+    for m in re.finditer(r"(\d+|[一二三四五六七八九十]+)\s*(?:天|小时|个?工作日|日)", claim_text):
+        token = m.group(0).replace(" ", "")
+        if token not in quote_norm:
+            return {**base, "supported": False, "support_status": "unsupported_claim_element",
+                    "reason": f"引用原文未覆盖结论时限「{token}」"}
     return {**base, "supported": True, "support_status": "supported",
             "reason": "引用来自 hits 且原文支持当前结论"}
 
 
-def compliance_precheck(product_features: dict[str, Any], sales_region: str, materials: list[str] | None,
-                        slices: list[dict[str, Any]], as_of: str = "2026-12-24") -> dict[str, Any]:
+def compliance_precheck(product_features: dict[str, Any], sales_region: str,
+                        materials: list[Any] | None,
+                        slices: list[dict[str, Any]], as_of: str | None = None) -> dict[str, Any]:
     """FR-087：只列适用规则与缺失/冲突/过期/责任人/时限；「不足」是有效结果，不宣告认证通过。"""
+    as_of = _today_str(as_of)
     region = sales_region.upper()
     cat = str(product_features.get("category") or "default")
     applicable = [s for s in slices if rule_applicability(s, region=region, category=cat, as_of=as_of)["applicable"]]
@@ -170,28 +215,34 @@ def compliance_precheck(product_features: dict[str, Any], sales_region: str, mat
                 "reason": "已过期"}
                for s in slices if s.get("effective_to") and _valid_date(s.get("effective_to")) and as_of > str(s["effective_to"])
                and rule_applicability(s, region=region, category=cat, as_of=str(s["effective_to"]))["applicable"]]
-    provided = {str(m).strip().lower() for m in (materials or []) if str(m).strip()}
+    provided = set()
+    inconsistent = []
+    for m in materials or []:
+        if isinstance(m, dict):
+            name = str(m.get("name") or m.get("title") or "").strip()
+            if name:
+                provided.add(name.lower())
+            if str(m.get("status") or "").lower() in ("expired", "invalid", "inconsistent") or m.get("expired"):
+                inconsistent.append({"item": name or "未知材料", "reason": m.get("reason") or "材料过期或冲突"})
+        else:
+            val = str(m).strip()
+            if val:
+                provided.add(val.lower())
     required = [str(s.get("title") or s.get("section") or "") for s in applicable]
     if not required:
         required = [f"{region} 适用合规材料（CE / FCC / 纺织标签 / 隐私等按类目判定）"]
     missing = []
     for req in required:
         rl = req.lower()
-        if not any(rl in p or p in rl for p in provided):
+        if not any(rl == p or rl in p or (len(p) >= 2 and p in rl) for p in provided):
             missing.append({"item": req, "status": "缺失", "evidence_source": f"{region}/{cat}/适用规则"})
-    inconsistent = []
-    for m in materials or []:
-        if isinstance(m, dict):
-            if str(m.get("status") or "").lower() in ("expired", "invalid", "inconsistent") or m.get("expired"):
-                inconsistent.append({"item": m.get("name") or m.get("title"), "reason": m.get("reason") or "材料过期或冲突"})
-    if not any(isinstance(m, dict) for m in (materials or [])):
-        inconsistent = []
-    status = "不足" if (not applicable or missing or inconsistent) else "待人工确认"
+    conflicts = detect_conflicts(applicable)["conflicts"]
+    status = "不足" if (not applicable or missing or inconsistent or expired or conflicts) else "待人工确认"
     return {"status": status, "sales_region": region,
             "product_features": product_features, "applicable_rules": applicable,
             "required_materials": required, "provided_materials": sorted(provided),
             "missing_items": missing, "inconsistent_items": inconsistent, "expired_items": expired,
-            "conflicts": detect_conflicts(applicable)["conflicts"],
+            "conflicts": conflicts,
             "confirmer": "产品安全 / 合规负责人", "due_date": "上架前",
             "note": "CE、FCC、纺织标签、隐私等必须按适用范围解释，不说所有商品都需要同一证书；缺证据与确认不合规是不同状态，不自行宣告认证通过；「不足」是有效结果"}
 
@@ -199,8 +250,10 @@ def compliance_precheck(product_features: dict[str, Any], sales_region: str, mat
 def redact(text: str) -> str:
     """FR-088：脱敏手机号、身份证、邮箱、私人地址。"""
     s = str(text or "")
-    s = re.sub(r"1[3-9]\d{9}", "[手机号已脱敏]", s)
-    s = re.sub(r"\b\d{17}[\dXx]\b", "[身份证已脱敏]", s)
+    # 先脱敏 18 位身份证（使用数字边界，避免中文前缀导致 \b 失效，也避免随后被手机号正则截断）
+    s = re.sub(r"(?<!\d)\d{17}[\dXx](?!\d)", "[身份证已脱敏]", s)
+    # 再脱敏手机号（同样用数字边界，避免从更长数字串中截取 11 位）
+    s = re.sub(r"(?<!\d)1[3-9]\d{9}(?!\d)", "[手机号已脱敏]", s)
     s = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "[邮箱已脱敏]", s)
     # 私人地址：省/市/区/街道/小区/路/号/室 等连续地址片段
     s = re.sub(r"[一-鿿]{2,}(?:省|市|区|县)[一-鿿0-9A-Za-z\-\s]{2,}(?:路|街|道|小区|花园|公寓|号|栋|室)[一-鿿0-9A-Za-z\-]*",

@@ -41,6 +41,42 @@ def _num(v, default=0.0) -> float:
         return default
 
 
+def _valid_date(value: Any) -> str | None:
+    """接受 YYYY-MM-DD（或 ISO 前缀），非法返回 None。"""
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d").date().isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_of(payload: dict[str, Any]) -> str:
+    raw = payload.get("as_of")
+    if raw in (None, ""):
+        return config.today().isoformat()
+    parsed = _valid_date(raw)
+    if not parsed:
+        raise AgentError("INVALID_PAYLOAD", "as_of 必须是合法的 YYYY-MM-DD 日期")
+    return parsed
+
+
+def _latest_repl_by_store(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """同一 SKU 的 ERP 补货建议按店铺取最新一行，避免历史版本重复累计。"""
+    latest: dict[str, dict[str, Any]] = {}
+    for r in rows or []:
+        store = str(r.get("store_name") or "").strip()
+        prev = latest.get(store)
+        if prev is None or str(r.get("created_at") or "") > str(prev.get("created_at") or ""):
+            latest[store] = r
+    return list(latest.values())
+
+
+def _row_inbound(r: dict[str, Any]) -> float:
+    """ERP 补货建议在途：inbound 为总量时直接使用，缺失时回退分仓字段求和，避免重复累加。"""
+    if r.get("inbound") not in (None, ""):
+        return max(0.0, _num(r.get("inbound")))
+    return sum(max(0.0, _num(r.get(k))) for k in ("local_inbound", "fba_inbound", "overseas_inbound"))
+
+
 def _urgency_rank(u: Any) -> int:
     return GROUP_META[classify_urgency(u)]["priority"]
 
@@ -64,14 +100,15 @@ class SupplyChainService:
         "run_pipeline": {"label": "端到端供应链运行", "description": "补货→采购→审批→ERP 打桩→到货跟踪并落检查点（FR-034）"},
         "approve_order": {"label": "审批采购单", "description": "按状态机批准/驳回并恢复续跑（FR-032/035）", "params": {"run_id": "运行 ID", "actor": "审批人", "action": "approve|reject"}},
         "pending_approvals": {"label": "待审批采购单", "description": "列出停在 PENDING_APPROVAL 的采购草稿，供审批人批准/驳回（FR-029/032/035）", "params": {}},
+        "purchase_orders": {"label": "采购单列表", "description": "列出供应链计划生成的采购单及审批/回执状态", "params": {"status": "可选，按状态筛选", "q": "可选，采购单号/回执号/SKU/供应商关键字"}},
         "resume_run": {"label": "恢复运行", "description": "审批通过后从检查点恢复（仅 planner/admin，FR-036）"},
         "audit_ledger": {"label": "动作账本看板", "description": "多维过滤与聚合统计（FR-040）"},
         "policy_versions": {"label": "策略版本", "description": "查看策略版本与阈值（FR-039）"},
         "explain": {"label": "自然语言解释", "description": "只解释确定性结果，不改变数字或结论（FR-041）"},
     }
 
-    def __init__(self) -> None:
-        self._orch = SupplyOrchestrator()
+    def __init__(self, persist: bool = False) -> None:
+        self._orch = SupplyOrchestrator(persist=persist)
 
     def handle(self, action: str, payload: dict[str, Any], session_id: str | None) -> AgentResult:
         if action == "inventory_overview":
@@ -90,6 +127,8 @@ class SupplyChainService:
             return self._approve_order(payload)
         if action == "pending_approvals":
             return self._pending_approvals()
+        if action == "purchase_orders":
+            return self._purchase_orders(payload)
         if action == "resume_run":
             return self._resume_run(payload)
         if action == "audit_ledger":
@@ -97,8 +136,10 @@ class SupplyChainService:
                                data=self._orch.ledger.query(**{k: payload.get(k) for k in ("action_type", "risk", "outcome", "object_ref", "date_from", "date_to") if payload.get(k)}),
                                meta={"engine": "control-plane"})
         if action == "policy_versions":
-            return AgentResult(agent=self.id, action=action, summary=f"策略版本 {', '.join(POLICY_VERSIONS)}",
-                               data={"versions": POLICY_VERSIONS}, meta={"engine": "control-plane"})
+            active_default = str(config.PLATFORM.get("default_policy_version") or "v1")
+            return AgentResult(agent=self.id, action=action, summary=f"策略版本 {', '.join(POLICY_VERSIONS)}（当前默认 {active_default}）",
+                               data={"versions": POLICY_VERSIONS, "active_default": active_default},
+                               meta={"engine": "control-plane"})
         if action == "explain":
             run_id = str(payload.get("run_id") or "")
             res = payload.get("result") or self._orch.runs.get(run_id) or {}
@@ -133,48 +174,71 @@ class SupplyChainService:
         prod = products[sku]
         inv_rows = [r for r in ds.load_inventory() if str(r.get("sku") or "").strip() == sku]
         repl_rows = [r for r in ds.load_replenishment() if str(r.get("sku") or "").strip() == sku]
-        repl = max(repl_rows, key=lambda r: str(r.get("created_at") or "")) if repl_rows else {}
-        daily = repl.get("daily_sales")
-        on_hand = sum(float(r.get("quantity") or 0) for r in inv_rows if (r.get("_scope") or "local") == "local")
-        fba = sum(float(r.get("available") or 0) for r in inv_rows if (r.get("_scope") or "") == "fba")
+        # 同一 SKU 可能有多店铺/多历史版本的补货建议：按店铺取最新行再汇总，避免历史版本重复累计
+        latest_repl = _latest_repl_by_store(repl_rows)
+        repl = max(latest_repl, key=lambda r: str(r.get("created_at") or "")) if latest_repl else {}
+        daily_vals = [r.get("daily_sales") for r in latest_repl if r.get("daily_sales") not in (None, "")]
+        daily = sum(_num(v) for v in daily_vals) if daily_vals else None
+        # 与库存总览保持一致：统一使用 available（可用库存）；FBA 单独列示，其余仓库计入现存
+        on_hand = sum(float(r.get("available") or 0) for r in inv_rows if (r.get("_scope") or "local") != "fba")
+        fba = sum(float(r.get("available") or 0) for r in inv_rows if (r.get("_scope") or "local") == "fba")
         # FR-021 在途：ERP 货件接口仅返回货件级字段（无 SKU 明细与数量），无法逐货件抵扣；
         # 若接口返回 sku + quantity + expected_arrival_date 则按货件读取，否则回退 ERP 补货建议的 inbound 聚合。
         shipments: list[dict[str, Any]] = []
+        # ERP 货件接口当前无 sku/quantity 字段：先从 shipment_name（如「FBA补货 SKU」）提取 SKU 关联货件
+        # 有数量但缺 ETA/确认的货件仍保留为未验证在途，交由计算结果显式提示，不静默当作有效抵扣。
         for s in ds.load_shipments():
-            if str(s.get("sku") or "").strip() != sku:
+            sku_field = str(s.get("sku") or "").strip()
+            shipment_name = str(s.get("shipment_name") or "")
+            matched = (sku_field == sku) if sku_field else (sku and sku in shipment_name)
+            if not matched:
                 continue
             qty = s.get("quantity") if s.get("quantity") is not None else s.get("qty")
             if qty in (None, ""):
-                continue
-            status_text = str(s.get("status_text") or "")
+                qty = s.get("received_qty")
+            status_text = str(s.get("status_text") or "").strip()
+            eta = str(s.get("expected_arrival_date") or s.get("eta") or "")[:10]
+            confirmed = status_text in ("运输中", "待发货")
+            try:
+                qty_num = int(float(qty)) if qty not in (None, "") else 0
+            except (TypeError, ValueError):
+                qty_num = 0
             shipments.append({
-                "shipment_id": str(s.get("shipment_id") or s.get("id")), "qty": qty,
-                "confirmed": status_text in ("运输中", "待发货", "已签收", "已接收", "部分签收"),
-                "eta_available": str(s.get("expected_arrival_date") or s.get("eta") or "")[:10],
+                "shipment_id": str(s.get("shipment_id") or s.get("id")), "qty": qty_num,
+                "confirmed": confirmed and qty_num > 0 and bool(eta),
+                "eta_available": eta, "status_text": status_text,
+                "sku_match": "field" if sku_field else "shipment_name",
+                "unverified_shipment": not (confirmed and qty_num > 0 and bool(eta)),
             })
-        in_transit_source = "ERP 货件接口按 SKU 明细"
+        in_transit_source = "ERP 货件接口按 SKU 明细" if shipments else "ERP 货件接口未匹配到 SKU 货件"
+        inbound = sum(_row_inbound(r) for r in latest_repl)
         if not shipments:
-            inbound = float(repl.get("inbound") or 0)
             if inbound > 0:
                 # FR-021：聚合 inbound 缺少货件确认与 ETA，不能伪装为已确认货件抵扣；
                 # 保留数量作为未验证线索，但不参与有效在途抵扣（effective_in_transit 严格过滤 confirmed+ETA）。
                 shipments = [{"shipment_id": f"ERP-INBOUND-{repl.get('recommendation_no') or sku}",
                               "qty": inbound, "confirmed": False, "eta_available": "",
-                              "unverified_inbound": True}]
+                              "unverified_inbound": True, "unverified_shipment": True}]
                 in_transit_source = "ERP 补货建议 inbound 聚合（货件接口无 SKU/数量明细，缺少确认与 ETA，按未验证线索不计入有效在途）"
             else:
                 in_transit_source = "无在途（货件接口无 SKU/数量明细且 ERP 补货建议 inbound=0）"
+        lead_vals = [_num(r.get("lead_days")) for r in latest_repl if r.get("lead_days") not in (None, "")]
+        lead_vals = [v for v in lead_vals if v > 0]
+        safety_vals = [_num(r.get("safety_days")) for r in latest_repl if r.get("safety_days") not in (None, "")]
+        moq_vals = [_num(r.get("moq")) for r in latest_repl if r.get("moq") not in (None, "")]
+        moq_vals = [v for v in moq_vals if v > 0]
         rule = {
-            "lead_time_days": float(repl.get("lead_days") or prod.get("procurement_lead_days") or 15),
-            "safety_days": float(repl.get("safety_days") if repl.get("safety_days") is not None else 2),
-            "moq": int(float(repl.get("moq") or prod.get("moq") or 1)),
-            "carton": int(float(repl.get("carton") or prod.get("default_carton_qty") or 1)),
-            "unit_cost": float(repl.get("unit_cost") or prod.get("cost") or 0),
+            # 缺省规则不臆造默认值：缺失时交由 calculate_replenishment 按停止条件处理
+            "lead_time_days": max(lead_vals) if lead_vals else float(prod.get("procurement_lead_days") or 0),
+            "safety_days": max(safety_vals) if safety_vals else 0.0,
+            "moq": int(max(moq_vals)) if moq_vals else int(float(prod.get("moq") or 0)),
+            "carton": int(float(prod.get("default_carton_qty") or 0)),
+            "unit_cost": float(prod.get("cost") or 0),
         }
         return {
             "sku_key": sku, "as_of": as_of, "idempotency_key": idempotency_key,
             "sales_window": {"qty_sold": daily, "days": 1, "is_promo": False,
-                             "source": "ERP 补货建议 daily_sales（日均净销量）"},
+                             "source": "ERP 补货建议各店铺最新行 daily_sales 汇总（日均净销量）"},
             "inventory": {"on_hand": on_hand, "fba": fba, "reserved": 0, "unavailable": 0},
             "in_transit": shipments, "in_transit_source": in_transit_source, "rule": rule,
         }
@@ -195,14 +259,22 @@ class SupplyChainService:
             pass
         return 7.12
 
-    def _erp_suppliers(self, sku: str) -> list[dict[str, Any]]:
-        """ERP 供应商 + 启用的报价单：按供应商去重取最优报价；MOQ 用 minimum_quantity；合规取主数据 status_text。"""
+    def _erp_suppliers(self, sku: str, as_of: str | None = None) -> list[dict[str, Any]]:
+        """ERP 供应商 + 启用且在有效期内的报价单：按供应商去重取最优报价；MOQ 用 minimum_quantity；合规取主数据 status_text。"""
         products = ds.product_map()
         suppliers = {str(s.get("id") or s.get("supplier_id")): s for s in ds.load_suppliers()}
         usd_cny = self._usd_cny_rate()
+        as_of_date = _valid_date(as_of) or _today()
         best: dict[str, dict[str, Any]] = {}
         for q in ds.load_quotes():
             if str(q.get("sku") or "").strip() != sku or not q.get("enabled"):
+                continue
+            # 只接受状态为 effective 且观察日在有效起止日期内的报价；过期/未生效报价不能参与推荐
+            if str(q.get("status") or "").strip().lower() != "effective":
+                continue
+            valid_from = _valid_date(q.get("valid_from"))
+            valid_to = _valid_date(q.get("valid_to"))
+            if not valid_from or not valid_to or valid_from > as_of_date or valid_to < as_of_date:
                 continue
             moq_raw = q.get("minimum_quantity")
             if moq_raw in (None, ""):
@@ -236,46 +308,78 @@ class SupplyChainService:
         sku = str(payload.get("sku") or "").strip()
         if not sku:
             raise AgentError("INVALID_PAYLOAD", "sku 不能为空")
-        as_of = str(payload.get("as_of") or config.today().isoformat())
+        as_of = _as_of(payload)
         key = str(payload.get("idempotency_key") or f"{sku}|{as_of}")
         inp = self._erp_inputs(sku, key, as_of)
-        res = planning.calculate_replenishment(inp["sales_window"], inp["inventory"], inp["in_transit"], inp["rule"],
-                                               as_of=as_of, idempotency_key=key, drafts=self._orch.drafts,
-                                               budget_cny=payload.get("budget_cny"),
-                                               policy_version=str(payload.get("policy_version") or config.PLATFORM.get("default_policy_version", "v1")))
+        try:
+            res = planning.calculate_replenishment(inp["sales_window"], inp["inventory"], inp["in_transit"], inp["rule"],
+                                                   as_of=as_of, idempotency_key=key, drafts=self._orch.drafts,
+                                                   budget_cny=payload.get("budget_cny"),
+                                                   policy_version=str(payload.get("policy_version") or config.PLATFORM.get("default_policy_version", "v1")),
+                                                   suppliers=self._erp_suppliers(sku, as_of=as_of))
+        except ValueError as exc:
+            raise AgentError("INVALID_PAYLOAD", str(exc), 400) from exc
         if res.get("status") == "ok" and (res.get("calculation") or {}).get("suggested_qty") is not None:
             # FR-022：补货计算入口也写入幂等草稿，同键换数量后续可触发 idempotency_conflict
             self._orch.drafts.setdefault(key, int(res["calculation"]["suggested_qty"]))
         text = control.explain_decision(res)
+        calc = res.get("calculation") or {}
+        warnings = []
+        if calc.get("unverified_inbound_qty"):
+            warnings.append(calc.get("in_transit_note") or "存在未验证在途，建议量可能偏高")
         return AgentResult(agent=self.id, action="plan_replenishment", summary=text,
                            data={**res, "sku": sku, "explanation": text,
                                  "in_transit_source": inp["in_transit_source"],
                                  "sales_window_source": inp["sales_window"].get("source")},
+                           warnings=warnings,
                            meta={"engine": "deterministic-replenishment", "requires_confirmation": True})
 
     def _select_supplier(self, payload: dict[str, Any]) -> AgentResult:
         sku = str(payload.get("sku") or "").strip()
         if not sku:
             raise AgentError("INVALID_PAYLOAD", "sku 不能为空")
-        res = supplier_mod.select_supplier(self._erp_suppliers(sku), demand_qty=payload.get("demand_qty"))
+        as_of = _as_of(payload)
+        res = supplier_mod.select_supplier(self._erp_suppliers(sku, as_of=as_of), demand_qty=payload.get("demand_qty"))
         text = control.explain_decision(res)
         return AgentResult(agent=self.id, action="select_supplier", summary=text,
                            data={**res, "sku": sku, "explanation": text},
                            meta={"engine": "supplier-scoring", "requires_confirmation": True})
+
+    def _purchase_orders(self, payload: dict[str, Any]) -> AgentResult:
+        status = str(payload.get("status") or "").strip()
+        q = str(payload.get("q") or "").strip().lower()
+        pos = self._orch.purchase_orders(limit=500, status=status or None)
+        if q:
+            pos = [p for p in pos if q in str(p.get("po_id") or "").lower()
+                   or q in str(p.get("erp_po_no") or "").lower()
+                   or q in str(p.get("sku_key") or "").lower()
+                   or q in str(p.get("supplier_name") or "").lower()
+                   or q in str(p.get("supplier_id") or "").lower()]
+        counts: dict[str, int] = {}
+        for p in pos:
+            st = str(p.get("status") or "unknown")
+            counts[st] = counts.get(st, 0) + 1
+        return AgentResult(
+            agent=self.id, action="purchase_orders",
+            summary=f"共 {len(pos)} 张采购单（待审批 {counts.get('PENDING_APPROVAL', 0)}、已确认 {counts.get('confirmed', 0)}、已驳回 {counts.get('rejected', 0)}）",
+            data={"purchase_orders": pos, "total": len(pos), "status_counts": counts,
+                  "note": "采购单保存在系统数据库，记录审批与回执状态。"},
+            meta={"engine": "control-plane"},
+        )
 
     def _pending_approvals(self) -> AgentResult:
         runs = self._orch.pending()
         return AgentResult(agent=self.id, action="pending_approvals",
                            summary=f"待审批采购单 {len(runs)} 张",
                            data={"total": len(runs), "runs": runs,
-                                 "note": "来自当前服务进程内端到端运行的内存检查点（重启后清空）；批准/驳回后即离开待审批队列"},
+                                 "note": "待审批记录已保存，服务重启后可继续审批；批准/驳回后即离开待审批队列"},
                            meta={"engine": "control-plane", "requires_confirmation": True})
 
     def _run_pipeline(self, payload: dict[str, Any]) -> AgentResult:
         sku = str(payload.get("sku") or "").strip()
         if not sku:
             raise AgentError("INVALID_PAYLOAD", "sku 不能为空")
-        as_of = str(payload.get("as_of") or config.today().isoformat())
+        as_of = _as_of(payload)
         key = str(payload.get("idempotency_key") or f"{sku}|{as_of}")
         role = str(payload.get("role") or "planner")
         try:
@@ -286,7 +390,7 @@ class SupplyChainService:
             res = self._orch.run(sku_key=sku, as_of=as_of, idempotency_key=key, role=role,
                                  sales_window=inp["sales_window"], inventory=inp["inventory"],
                                  in_transit=inp["in_transit"], rule=inp["rule"],
-                                 suppliers=self._erp_suppliers(sku), budget_cny=payload.get("budget_cny"),
+                                 suppliers=self._erp_suppliers(sku, as_of=as_of), budget_cny=payload.get("budget_cny"),
                                  autonomy=str(payload.get("autonomy") or "semi_auto"),
                                  policy_version=str(payload.get("policy_version") or config.PLATFORM.get("default_policy_version", "v1")))
             res.setdefault("in_transit_source", inp["in_transit_source"])
@@ -294,19 +398,27 @@ class SupplyChainService:
             raise AgentError("PERMISSION_DENIED", str(exc), 403)
         except ValueError as exc:
             raise AgentError("INVALID_PAYLOAD", str(exc), 400)
+        calc = ((res.get("replenishment") or {}).get("calculation") or {}) if isinstance(res, dict) else {}
+        warnings = []
+        if calc.get("unverified_inbound_qty"):
+            warnings.append(calc.get("in_transit_note") or "存在未验证在途，建议量可能偏高")
         return AgentResult(agent=self.id, action="run_pipeline", summary=f"供应链运行 {res['run_id']}：{res['status']}",
-                           data=res, meta={"engine": "supply-orchestrator", "requires_confirmation": True})
+                           data=res, warnings=warnings,
+                           meta={"engine": "supply-orchestrator", "requires_confirmation": True})
 
     def _approve_order(self, payload: dict[str, Any]) -> AgentResult:
         run_id = str(payload.get("run_id") or "").strip()
         actor = str(payload.get("actor") or "采购经理")
+        action = str(payload.get("action") or "approve").strip().lower()
         if not run_id:
             raise AgentError("INVALID_PAYLOAD", "run_id 不能为空")
+        if action not in ("approve", "reject"):
+            raise AgentError("INVALID_PAYLOAD", "action 只能是 approve 或 reject")
         try:
-            res = self._orch.approve(run_id, actor, str(payload.get("action") or "approve"))
+            res = self._orch.approve(run_id, actor, action)
         except control.PermissionDenied as exc:
             raise AgentError("PERMISSION_DENIED", str(exc), 403)
-        except (control.ApprovalStateError, KeyError) as exc:
+        except (control.ApprovalStateError, KeyError, ValueError) as exc:
             raise AgentError("APPROVAL_STATE_ERROR", str(exc), 400)
         return AgentResult(agent=self.id, action="approve_order", summary=f"审批结果：{res['status']}",
                            data=res, meta={"engine": "approval-state-machine"})
@@ -315,8 +427,14 @@ class SupplyChainService:
         run_id = str(payload.get("run_id") or "").strip()
         if not run_id:
             raise AgentError("INVALID_PAYLOAD", "run_id 不能为空")
+        raw_as_of = payload.get("as_of")
+        as_of = None
+        if raw_as_of not in (None, ""):
+            as_of = _valid_date(raw_as_of)
+            if not as_of:
+                raise AgentError("INVALID_PAYLOAD", "as_of 必须是合法的 YYYY-MM-DD 日期")
         try:
-            res = self._orch.resume(run_id, str(payload.get("role") or "planner"), as_of=payload.get("as_of"))
+            res = self._orch.resume(run_id, str(payload.get("role") or "planner"), as_of=as_of)
         except control.PermissionDenied as exc:
             raise AgentError("PERMISSION_DENIED", str(exc), 403)
         except KeyError as exc:
@@ -380,18 +498,25 @@ class SupplyChainService:
 
         for sku, lst in repl_by.items():
             a = ensure(sku)
-            rep = sorted(lst, key=lambda r: (-_urgency_rank(r.get("urgency")), -_num(r.get("suggested_qty"))))[0]
+            # 同 SKU 多店铺/多历史版本：按店铺取最新行后再聚合，避免历史版本重复累计或只取单店铺
+            latest = _latest_repl_by_store(lst)
+            rep = sorted(latest, key=lambda r: (-_urgency_rank(r.get("urgency")), -_num(r.get("suggested_qty"))))[0]
             a["urgency"] = rep.get("urgency")
             a["urgency_group"] = classify_urgency(rep.get("urgency"))
             a["urgency_label"] = GROUP_META[a["urgency_group"]]["label"]
             a["urgency_tone"] = GROUP_META[a["urgency_group"]]["tone"]
-            a["repl_suggested_qty"] = int(sum(_num(r.get("suggested_qty")) for r in lst))
-            a["repl_count"] = len(lst)
-            a["daily_sales"] = round(_num(rep.get("daily_sales")), 3)
-            a["lead_days"] = int(_num(rep.get("lead_days")))
-            a["safety_days"] = int(_num(rep.get("safety_days")))
-            a["moq"] = int(_num(rep.get("moq")))
-            a["inbound"] = _num(rep.get("inbound")) + _num(rep.get("local_inbound")) + _num(rep.get("fba_inbound")) + _num(rep.get("overseas_inbound"))
+            a["repl_suggested_qty"] = int(sum(_num(r.get("suggested_qty")) for r in latest))
+            a["repl_count"] = len(latest)
+            a["daily_sales"] = round(sum(_num(r.get("daily_sales")) for r in latest
+                                         if r.get("daily_sales") not in (None, "")), 3)
+            lead_vals = [int(_num(r.get("lead_days"))) for r in latest if r.get("lead_days") not in (None, "")]
+            safety_vals = [int(_num(r.get("safety_days"))) for r in latest if r.get("safety_days") not in (None, "")]
+            moq_vals = [int(_num(r.get("moq"))) for r in latest if r.get("moq") not in (None, "")]
+            moq_vals = [v for v in moq_vals if v > 0]
+            a["lead_days"] = max(lead_vals) if lead_vals else 0
+            a["safety_days"] = max(safety_vals) if safety_vals else 0
+            a["moq"] = max(moq_vals) if moq_vals else 0
+            a["inbound"] = sum(_row_inbound(r) for r in latest)
             a["status_text"] = rep.get("status_text") or ""
             a["stockout_date"] = rep.get("stockout_date")
             a["suggested_purchase_date"] = rep.get("suggested_purchase_date")
@@ -501,7 +626,14 @@ class SupplyChainService:
         products = ctx["products"]
         today = ctx["today"]
         plan = []
-        for r in ctx["repl"]:
+        # 同一 SKU 可能保留多天历史补货建议：按店铺取最新一行，避免把历史版本当当前建议展示/累计
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for r0 in ctx["repl"]:
+            grouped.setdefault(str(r0.get("sku") or "").strip(), []).append(r0)
+        current_rows: list[dict[str, Any]] = []
+        for rows in grouped.values():
+            current_rows.extend(_latest_repl_by_store(rows))
+        for r in current_rows:
             sku = str(r.get("sku") or "").strip()
             p = products.get(sku) or {}
             grp = classify_urgency(r.get("urgency"))
@@ -512,7 +644,7 @@ class SupplyChainService:
             safety = int(_num(r.get("safety_days")))
             moq = int(_num(r.get("moq"))) or int(_num(p.get("moq")))
             available = sum(_num(r.get(k)) for k in ("local_available", "fba_available", "overseas_available"))
-            inbound = _num(r.get("inbound"))
+            inbound = _row_inbound(r)
             position = available + inbound
             target = daily * (lead + safety) if (daily > 0 and (lead + safety) > 0) else None
             domain_qty = None
@@ -575,7 +707,7 @@ class SupplyChainService:
             data={"plan": plan, "summary": summary,
                   "formula": "独立复核口径：目标库存 = 日均销量 ×（采购交期 + 安全天数）；参考补货量 = 按 MOQ 向上取整(目标库存 − 可用库存 − 在途)；同时校验 ERP 建议量是否为 MOQ 整数倍",
                   "as_of": today},
-            evidence=[{"source": "ERP 补货建议", "ref": "/api/v1/replenishment", "detail": f"{len(ctx['repl'])} 条建议"},
+            evidence=[{"source": "ERP 补货建议", "ref": "/api/v1/replenishment", "detail": f"{len(current_rows)} 条当前建议（按店铺最新行）"},
                       {"source": "ERP 商品主数据", "ref": "/api/v1/products", "detail": "采购成本 / MOQ / 交期"}],
             warnings=["「独立复核口径」为本系统按 ERP 字段重算的参考值，仅用于发现 ERP 建议量与 MOQ/覆盖天数的偏差；不替代 ERP 建议",
                       "系统不会创建采购单或修改 ERP 数据"],

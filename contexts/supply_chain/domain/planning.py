@@ -34,15 +34,20 @@ def money(x: Decimal) -> float:
 
 
 def effective_in_transit(shipments: list[dict], target_arrival: str | None = None) -> tuple[int, list[str]]:
-    """FR-021：按货件号去重；仅抵扣已确认且带预计可售日、且预计可售日 ≤ 目标到仓日的货件。"""
+    """FR-021：按货件号去重；仅抵扣已确认且带预计可售日、且预计可售日 ≤ 目标到仓日的货件。
+
+    缺少目标到仓日时无法判断货件是否能在目标到仓日前可售，保守起见不抵扣任何货件。
+    去重仅在货件通过全部校验后进行，避免同货件号的第一条无效记录屏蔽后续有效记录。
+    """
     seen: set[str] = set()
     total = 0
     used: list[str] = []
+    if not target_arrival:
+        return 0, []
     for sh in shipments or []:
         sid = str(sh.get("shipment_id") or sh.get("id") or "")
         if not sid or sid in seen:
             continue
-        seen.add(sid)
         # 缺失 confirmed 不能视为已确认（只有明确确认才可抵扣）
         if str(sh.get("confirmed", "")).strip().lower() not in ("true", "1", "yes", "confirmed"):
             continue
@@ -50,10 +55,11 @@ def effective_in_transit(shipments: list[dict], target_arrival: str | None = Non
         if not eta:
             # 缺少预计可售日无法判断是否早于目标到仓日，不抵扣
             continue
-        if target_arrival and eta > target_arrival:
+        if eta > target_arrival:
             continue
         qty = int(d(sh.get("qty")))
         if qty > 0:
+            seen.add(sid)
             total += qty
             used.append(sid)
     return total, used
@@ -126,6 +132,8 @@ def calculate_replenishment(
         "as_of": as_of, "idempotency_key": idempotency_key, "status": "ok", "stop_reason": None,
         "stop_label": None, "calculation": None, "approval_route": None, "policy_version": policy_version,
     }
+    # 策略版本非法时立即报错（不因后续停止条件提前返回而漏校验）
+    approval_route(Decimal("0"), policy_version)
 
     def stop(code: str) -> dict[str, Any]:
         out.update({"status": "STOPPED", "stop_reason": code, "stop_label": STOP_LABELS[code]})
@@ -137,7 +145,7 @@ def calculate_replenishment(
     carton = int(d(rule.get("carton")))
     moq = int(d(rule.get("moq")))
     unit_cost = d(rule.get("unit_cost"))
-    if lead <= 0 or safety < 0 or moq <= 0 or carton <= 0:
+    if lead <= 0 or safety < 0 or moq <= 0 or carton <= 0 or unit_cost <= 0:
         return stop("invalid_carton" if carton <= 0 else "missing_rule")
     on_hand = d(inventory.get("on_hand"))
     fba = d(inventory.get("fba"))
@@ -156,6 +164,20 @@ def calculate_replenishment(
             pass
     # FR-021：仅抵扣预计可售日不晚于目标到仓日的已确认货件
     in_transit_qty, used_shipments = effective_in_transit(in_transit, target_arrival)
+    # 未验证在途（缺确认/ETA、或 ETA 晚于目标到仓日、或 ERP inbound 聚合）不计入抵扣，
+    # 但单独透出明细与合计，避免建议量偏高被误认为完整净缺口。
+    used_set = set(used_shipments)
+    unverified_details = []
+    for sh in in_transit or []:
+        sid = str(sh.get("shipment_id") or sh.get("id") or "")
+        qty_u = int(d(sh.get("qty")))
+        if qty_u <= 0 or sid in used_set:
+            continue
+        reason = "ERP inbound 聚合（缺确认/ETA）" if sh.get("unverified_inbound") else (
+            "缺少确认或 ETA" if not sh.get("confirmed") or not (sh.get("eta_available") or sh.get("eta")) else "ETA 晚于目标到仓日")
+        unverified_details.append({"shipment_id": sid, "qty": qty_u,
+                                   "status_text": sh.get("status_text"), "reason": reason})
+    unverified_inbound = sum(x["qty"] for x in unverified_details)
     target_stock = daily * (lead + safety)
     net_gap = max(Decimal("0"), target_stock - on_hand - fba - Decimal(in_transit_qty))
     suggested = int(math.ceil(max(float(net_gap), moq) / carton) * carton)
@@ -169,6 +191,10 @@ def calculate_replenishment(
         "used_shipments": used_shipments, "net_gap": money(net_gap),
         "suggested_qty": suggested, "carton": carton, "moq": moq,
         "unit_cost": money(unit_cost), "cargo_value_cny": money(cargo),
+        "unverified_inbound_qty": unverified_inbound,
+        "unverified_shipments": unverified_details,
+        "in_transit_note": (f"存在 {unverified_inbound} 件未验证在途未计入抵扣（缺确认/ETA 或晚于目标到仓日），建议量可能偏高"
+                            if unverified_inbound > 0 else ""),
         "formula": "目标库存=日均销量×(交期+安全天数)；净缺口=max(0,目标库存−现存−FBA−有效在途)；建议量=ceil(max(净缺口,MOQ)/箱规)×箱规",
     }
     # 幂等校验 & 预算冲突（货值超预算时停止，不擅自减量）

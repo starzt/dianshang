@@ -122,7 +122,7 @@ def parse_review_html(html: str, asin: str, limit: int = REVIEWS_PER_ASIN) -> li
     return rows
 
 
-def _review_page(asin: str, marketplace: str) -> dict[str, Any]:
+def _review_page(asin: str, marketplace: str, limit: int = REVIEWS_PER_ASIN) -> dict[str, Any]:
     if httpx is None or BeautifulSoup is None:
         return {"status": "unavailable", "reviews": [], "error": "缺少 httpx / beautifulsoup4"}
     domain = amazon.MARKETPLACES.get(marketplace, "com")
@@ -146,15 +146,19 @@ def _review_page(asin: str, marketplace: str) -> dict[str, Any]:
             or response.url.path.rstrip("/").endswith("/nojavascript")
             or "verifying browser capabilities" in lowered):
         return {"status": "blocked", "reviews": [], "url": url, "error": "Amazon 返回验证页"}
-    reviews = parse_review_html(page, asin)
+    reviews = parse_review_html(page, asin, limit=limit)
     return {"status": "ok" if reviews else "empty", "reviews": reviews, "url": url,
             "error": None if reviews else "该评论页未解析到评论正文"}
 
 
-def fetch_reviews(asins: list[str], marketplace: str = "US") -> dict[str, Any]:
+def fetch_reviews(asins: list[str], marketplace: str = "US", max_reviews: int = REVIEWS_PER_ASIN) -> dict[str, Any]:
     """Fetch a bounded sample of public review pages and cache the result."""
+    try:
+        limit_reviews = max(1, min(int(max_reviews or REVIEWS_PER_ASIN), 50))
+    except (TypeError, ValueError):
+        limit_reviews = REVIEWS_PER_ASIN
     unique = list(dict.fromkeys(str(asin).strip().upper() for asin in asins if str(asin).strip()))[:MAX_ASINS]
-    key = f"{marketplace}|{','.join(unique)}|{REVIEWS_PER_ASIN}"
+    key = f"{marketplace}|{','.join(unique)}|{limit_reviews}"
     cached = _cache_get(key)
     if cached is not None:
         return cached
@@ -162,7 +166,7 @@ def fetch_reviews(asins: list[str], marketplace: str = "US") -> dict[str, Any]:
     collected = []
     errors = []
     for asin in unique:
-        result = _review_page(asin, marketplace)
+        result = _review_page(asin, marketplace, limit=limit_reviews)
         pages.append({"asin": asin, "status": result["status"], "count": len(result["reviews"]),
                       "url": result.get("url"), "error": result.get("error")})
         collected.extend(result["reviews"])

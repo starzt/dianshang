@@ -551,7 +551,8 @@ def _fetch_1688(keyword_zh: str, limit: int) -> dict[str, Any]:
 # 聚合入口
 # --------------------------------------------------------------------------
 def search(keyword: str, product_name: str = "", fx_rate: float | None = None,
-           limit: int | None = None, force: bool = False) -> dict[str, Any]:
+           limit: int | None = None, force: bool = False,
+           platforms: list[str] | None = None) -> dict[str, Any]:
     """实时搜索 1688 / Alibaba.com 供应商线索，返回结构化候选与各来源状态。
 
     返回：{"ok": bool, "items": [...], "sources": {"alibaba": {...}, "1688": {...}},
@@ -571,8 +572,12 @@ def search(keyword: str, product_name: str = "", fx_rate: float | None = None,
                     "1688": {"ok": False, "status": "disabled", "count": 0, "error": "SUPPLIER_CRAWL=0"}},
                 "degraded": False, "errors": [], "fetched_at": now, "from_cache": False}
     cookie = _cookie_1688()
+    want_platforms = [str(x).strip().lower().replace("alibaba.com", "alibaba") for x in (platforms or []) if str(x).strip()]
+    want_alibaba = not want_platforms or "alibaba" in want_platforms or "阿里巴巴" in want_platforms
+    want_1688 = not want_platforms or "1688" in want_platforms
     cache_params = {
         "keyword": keyword, "product_name": product_name, "limit": limit, "fx_rate": fx_rate,
+        "want_alibaba": want_alibaba, "want_1688": want_1688,
         "alibaba_enabled": bool(_cfg("supplier_alibaba_enabled", True)),
         "1688_enabled": bool(_cfg("supplier_1688_enabled", True)),
         "cookie_version": hashlib.sha256(cookie.encode("utf-8")).hexdigest(),
@@ -595,7 +600,7 @@ def search(keyword: str, product_name: str = "", fx_rate: float | None = None,
     all_items: list[dict] = []
 
     # Alibaba.com（公开 countrysearch 页；无需登录，搜索词优先英文）
-    if bool(_cfg("supplier_alibaba_enabled", True)):
+    if want_alibaba and bool(_cfg("supplier_alibaba_enabled", True)):
         alibaba_terms = _en_terms(keyword, product_name)
         res = _run_with_deadline(lambda: _fetch_alibaba(keyword, product_name, limit, fx_rate), timeout)
         a_items = [x for x in (res.pop("items", []) or []) if isinstance(x, dict)]
@@ -607,10 +612,11 @@ def search(keyword: str, product_name: str = "", fx_rate: float | None = None,
                               "error": res.get("error"), "fetched_at": now}
         all_items.extend(a_items)
     else:
-        sources["alibaba"] = {"ok": False, "status": "disabled", "count": 0, "error": "ALIBABA_CRAWL=0"}
+        sources["alibaba"] = {"ok": False, "status": "disabled" if not want_alibaba else "disabled", "count": 0,
+                              "error": "未选择 Alibaba 平台" if not want_alibaba else "ALIBABA_CRAWL=0"}
 
     # 1688（需要用户本人登录 Cookie；无 Cookie 直接如实降级，不发请求绕过）
-    if bool(_cfg("supplier_1688_enabled", True)):
+    if want_1688 and bool(_cfg("supplier_1688_enabled", True)):
         if not zh_kw:
             sources["1688"] = {"ok": False, "status": "skipped", "count": 0, "url": "",
                                "error": "1688 需要中文关键词（可提供 ERP SKU，自动使用商品中文名）"}
@@ -631,7 +637,8 @@ def search(keyword: str, product_name: str = "", fx_rate: float | None = None,
                                "error": res.get("error"), "fetched_at": now}
             all_items.extend(c_items)
     else:
-        sources["1688"] = {"ok": False, "status": "disabled", "count": 0, "error": "ALIBABA_1688_CRAWL=0"}
+        sources["1688"] = {"ok": False, "status": "disabled", "count": 0,
+                           "error": "未选择 1688 平台" if not want_1688 else "ALIBABA_1688_CRAWL=0"}
 
     all_items.sort(key=lambda x: (x.get("unit_price_cny") is None,
                                   x.get("unit_price_cny") if x.get("unit_price_cny") is not None else 1e18))

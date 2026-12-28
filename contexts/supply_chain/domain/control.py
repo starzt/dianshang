@@ -140,6 +140,18 @@ class Approval:
                 "required_approvers": self.required_approvers, "approved_by": list(self.approved_by),
                 "approver": self.approver, "history": self.history}
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Approval":
+        """从检查点恢复审批对象（保留状态、审批人与历史）。"""
+        obj = cls(str(data.get("intent_id") or data.get("po_id") or ""),
+                  list(data.get("required_approvers") or ["采购经理"]))
+        obj.approval_id = str(data.get("approval_id") or obj.approval_id)
+        obj.approved_by = list(data.get("approved_by") or [])
+        obj.approver = data.get("approver")
+        obj.state = str(data.get("state") or "DRAFT")
+        obj.history = list(data.get("history") or [])
+        return obj
+
 
 class ActionLedger:
     """FR-033 / FR-040 动作账本：每次动作留痕可溯源，支持多维过滤与聚合。"""
@@ -198,14 +210,24 @@ def erp_write_po(po: dict[str, Any], supplier_master: list[dict[str, Any]], rece
     return receipt
 
 
+def _iso_date(value: Any, default: str | None = None) -> str | None:
+    try:
+        return date.fromisoformat(str(value)[:10]).isoformat()
+    except (TypeError, ValueError):
+        return default
+
+
 def arrival_tracking(po: dict[str, Any], lead_days: int, as_of: str | None = None) -> dict[str, Any]:
     """FR-037 / 9.2.19：ETA = 下单日 + 供应商交期；已到则 arrived。"""
-    order_date = str(po.get("created_at") or as_of or date.today().isoformat())[:10]
+    today = _iso_date(as_of, None) if as_of else date.today().isoformat()
+    if not today:
+        # 非法观察日不能按字符串直接比较，回退到系统当天
+        today = date.today().isoformat()
+    order_date = _iso_date(po.get("created_at"), None) or _iso_date(as_of, None) or today
     try:
         eta = (date.fromisoformat(order_date) + timedelta(days=int(lead_days))).isoformat()
     except ValueError:
         eta = None
-    today = as_of or date.today().isoformat()
     return {"po_id": po.get("po_id"), "eta": eta, "status": "arrived" if eta and eta <= today else "scheduled",
             "lead_days": int(lead_days), "as_of": today}
 

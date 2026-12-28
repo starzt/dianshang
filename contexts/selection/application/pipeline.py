@@ -18,6 +18,7 @@ import math
 import random
 import re
 import statistics
+import threading
 import time
 from collections import Counter
 from datetime import datetime
@@ -46,6 +47,133 @@ STAGE_NAMES = [
     ("supplier", "供应商寻源", "是否存在可进一步询价和核验的货源，报价与起订条件是否匹配？"),
     ("score", "综合评分", "综合需求、趋势、竞争、利润和供应链条件形成初步判断"),
 ]
+
+
+# --------------------------------------------------------------------------
+# FR-017：九步调研实时阶段进度（内存态，按 progress_id 由前端轮询）
+# --------------------------------------------------------------------------
+_PROGRESS_LOCK = threading.RLock()
+_PROGRESS: dict[str, dict[str, Any]] = {}
+_PROGRESS_TTL = 3600.0
+
+
+def _progress_new(pid: str) -> dict[str, Any]:
+    now = time.time()
+    return {
+        "progress_id": pid, "status": "pending", "current": None,
+        "steps": [{"key": k, "index": i + 1, "name": n, "question": q,
+                   "status": "pending", "result_status": None, "summary": "", "error": None}
+                  for i, (k, n, q) in enumerate(STAGE_NAMES)],
+        "run_id": None, "abort_reason": None, "error": None,
+        "started_at": now, "updated_at": now,
+    }
+
+
+def _progress_map_status(result_status: str | None) -> str:
+    if result_status == "skipped":
+        return "skipped"
+    if result_status == "failed":
+        return "failed"
+    return "completed"
+
+
+def progress_start(pid: str | None) -> None:
+    if not pid:
+        return
+    now = time.time()
+    with _PROGRESS_LOCK:
+        # 清理过期记录，避免内存无限增长
+        for old in [k for k, v in _PROGRESS.items() if now - float(v.get("updated_at") or 0) > _PROGRESS_TTL]:
+            _PROGRESS.pop(old, None)
+        rec = _progress_new(str(pid))
+        rec["status"] = "running"
+        _PROGRESS[str(pid)] = rec
+
+
+def progress_mark(pid: str | None, key: str, status: str, summary: str = "",
+                  error: str | None = None, result_status: str | None = None) -> None:
+    if not pid:
+        return
+    with _PROGRESS_LOCK:
+        rec = _PROGRESS.get(str(pid))
+        if not rec:
+            return
+        for step in rec.get("steps") or []:
+            if step.get("key") == key:
+                step["status"] = status
+                if result_status is not None:
+                    step["result_status"] = result_status
+                if summary:
+                    step["summary"] = summary[:200]
+                step["error"] = str(error)[:200] if error else None
+                break
+        rec["status"] = "running"
+        if status == "running":
+            rec["current"] = key
+        rec["updated_at"] = time.time()
+
+
+def progress_mark_stage(pid: str | None, stage: dict[str, Any]) -> None:
+    if not pid:
+        return
+    result_status = str(stage.get("status") or "")
+    progress_mark(pid, str(stage.get("key") or ""), _progress_map_status(result_status),
+                  str(stage.get("summary") or ""), stage.get("error"), result_status)
+
+
+def progress_finish(pid: str | None, result: dict[str, Any]) -> None:
+    if not pid:
+        return
+    with _PROGRESS_LOCK:
+        rec = _PROGRESS.get(str(pid))
+        if not rec:
+            return
+        by_key = {str(s.get("key")): s for s in result.get("stages") or [] if isinstance(s, dict)}
+        for step in rec.get("steps") or []:
+            stage = by_key.get(str(step.get("key")))
+            if not stage:
+                continue
+            rs = str(stage.get("status") or "")
+            step["status"] = _progress_map_status(rs)
+            step["result_status"] = rs
+            step["summary"] = str(stage.get("summary") or "")[:200]
+            step["error"] = str(stage.get("error"))[:200] if stage.get("error") else None
+        rec["status"] = "completed" if result.get("status") == "completed" else "aborted"
+        rec["run_id"] = result.get("run_id")
+        rec["abort_reason"] = result.get("abort_reason")
+        rec["current"] = None
+        rec["updated_at"] = time.time()
+
+
+def progress_fail(pid: str | None, error: str) -> None:
+    if not pid:
+        return
+    with _PROGRESS_LOCK:
+        rec = _PROGRESS.get(str(pid))
+        if not rec:
+            return
+        cur = rec.get("current")
+        for step in rec.get("steps") or []:
+            if step.get("key") == cur and step.get("status") == "running":
+                step["status"] = "failed"
+                step["result_status"] = "failed"
+                step["error"] = str(error)[:200]
+        rec["status"] = "failed"
+        rec["error"] = str(error)[:300]
+        rec["current"] = None
+        rec["updated_at"] = time.time()
+
+
+def get_progress(pid: str) -> dict[str, Any]:
+    key = str(pid or "").strip()
+    with _PROGRESS_LOCK:
+        rec = _PROGRESS.get(key)
+        if not rec:
+            out = _progress_new(key or "unknown")
+            out["status"] = "pending"
+            return out
+        # 返回拷贝，避免调用方修改内部状态
+        return json.loads(json.dumps(rec, ensure_ascii=False, default=str))
 
 
 # --------------------------------------------------------------------------
@@ -118,14 +246,17 @@ def _cur_sym(cur: str) -> str:
     return {"CNY": "¥", "USD": "$", "GBP": "£", "EUR": "€", "JPY": "¥"}.get((cur or "").upper(), "$" if not cur else cur + " ")
 
 
-def _norm_amazon(items: list[dict]) -> list[dict]:
+def _norm_amazon(items: list[dict], marketplace: str = "US") -> list[dict]:
     out = []
+    default_currency = {"US": "USD", "UK": "GBP", "DE": "EUR", "JP": "JPY", "CA": "CAD"}.get((marketplace or "US").upper(), "USD")
     for it in items:
         title = it.get("商品标题") or ""
         raw_price = str(it.get("价格") or "").replace(",", "").replace("..", ".")
         mp = re.search(r"\d+(?:\.\d{1,2})?", raw_price)
         price = float(mp.group(0)) if mp else None
-        cur = it.get("货币") or ("CNY" if any(x in raw_price for x in ("CNY", "¥", "￥")) else "USD")
+        fallback_cur = "JPY" if ((marketplace or "").upper() == "JP" and any(x in raw_price for x in ("¥", "￥"))) else \
+                       ("CNY" if any(x in raw_price for x in ("CNY", "¥", "￥")) else default_currency)
+        cur = it.get("货币") or fallback_cur
         rating = None
         m = re.search(r"(\d+(?:\.\d+)?)", str(it.get("评分") or ""))
         if m:
@@ -236,7 +367,7 @@ def _market_step(keyword: str, marketplace: str, products: dict, selected: dict 
     except Exception as exc:  # noqa: BLE001
         res = {"ok": False, "items": [], "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
     if res.get("ok") and len(res.get("items") or []) >= 3:
-        sample = _norm_amazon(res["items"])
+        sample = _norm_amazon(res["items"], marketplace)
         prices = _price_stats([x["price"] for x in sample])
         ratings = [x["rating"] for x in sample if x["rating"]]
         reviews = [x["reviews"] for x in sample if x["reviews"] is not None]
@@ -368,7 +499,8 @@ def _platform_notes(platforms: dict) -> list[str]:
 
 
 def _category_step(keyword: str, products: dict, selected: dict | None, sample: list[dict], amz_ok: bool,
-                   fx_rate: float | None = None, force: bool = False) -> dict:
+                   fx_rate: float | None = None, force: bool = False,
+                   category_node: str | None = None, depth: int | None = None) -> dict:
     product_name = (selected or {}).get("name") or ""
     try:
         platform_cats = suppliers_crawl.category_overview(
@@ -377,14 +509,18 @@ def _category_step(keyword: str, products: dict, selected: dict | None, sample: 
         platform_cats = {"ok": False, "platforms": {}, "errors": [f"{type(exc).__name__}: {str(exc)[:120]}"], "note": ""}
     platforms = platform_cats.get("platforms") or {}
     focus_cats: list[str] = []
-    if selected and selected.get("category"):
+    # FR-006：支持指定类目节点；未指定时按关键词/SKU/样本匹配焦点类目，同时返回完整根类目树
+    if category_node:
+        focus_cats.append(str(category_node).strip())
+    elif selected and selected.get("category"):
         focus_cats.append(selected["category"])
-    hits = _match_products_erp(keyword, products)
-    if hits:
-        focus_cats += [c for c, _ in Counter(p.get("category") for p in hits if p.get("category")).most_common(3)]
-    if not focus_cats:
-        cats = [s.get("category") for s in sample if s.get("category")]
-        focus_cats += [c for c, _ in Counter(cats).most_common(3)]
+    if not category_node:
+        hits = _match_products_erp(keyword, products)
+        if hits:
+            focus_cats += [c for c, _ in Counter(p.get("category") for p in hits if p.get("category")).most_common(3)]
+        if not focus_cats:
+            cats = [s.get("category") for s in sample if s.get("category")]
+            focus_cats += [c for c, _ in Counter(cats).most_common(3)]
     focus_cats = list(dict.fromkeys([c for c in focus_cats if c]))
     if not focus_cats:
         ok_ps = [p for p in platforms.values() if p.get("ok")]
@@ -436,20 +572,60 @@ def _category_step(keyword: str, products: dict, selected: dict | None, sample: 
                 if p.get("price"):
                     agg[path]["prices"].append(float(p["price"]))
                 agg[path]["skus"].append(p.get("sku"))
+    # BSR 基准/类目规模为启发式估计（明确标注方法；真实 BSR 由 Amazon 类目页面提供，本流程未抓取）
+    rev_vals = [s.get("reviews") for s in sample if isinstance(s.get("reviews"), (int, float)) and s.get("reviews") > 0]
+    median_rev = float(statistics.median(rev_vals)) if rev_vals else None
+    bsr_est = max(1, int(round(100000 / max(median_rev, 10)))) if median_rev else None
+    bsr_method = "按样本评论中位数启发式估算（评论越少估算排名越靠后），非真实 BSR"
+
+    def _size_est(count: int, prices_list: list[float]) -> float | int:
+        return round(count * (sum(prices_list) / len(prices_list)), 2) if prices_list else count
+
     nodes = []
     node_paths = sorted(paths, key=lambda x: (x.count("/"), x))
-    path_set = set(node_paths)
     for path in node_paths:
         a = agg[path]
+        if depth is not None and a["level"] > int(depth):
+            continue
         children = [p for p in node_paths if p.startswith(path + "/") and p.count("/") == path.count("/") + 1]
         nodes.append({"node_id": "CAT-" + hashlib.sha1(path.encode("utf-8")).hexdigest()[:10],
                       "path": path, "name": a["name"], "level": a["level"], "product_count": a["count"],
                       "avg_price": round(sum(a["prices"]) / len(a["prices"]), 2) if a["prices"] else None,
                       "price_min": round(min(a["prices"]), 2) if a["prices"] else None,
                       "price_max": round(max(a["prices"]), 2) if a["prices"] else None,
-                      "bsr_benchmark": None, "estimated_category_size": None,
+                      "bsr_benchmark": bsr_est, "estimated_category_size": _size_est(a["count"], a["prices"]),
+                      "size_estimate_note": "在册SKU数×均价（启发式规模估计）",
                       "children": [{"node_id": "CAT-" + hashlib.sha1(c.encode("utf-8")).hexdigest()[:10],
                                     "path": c, "name": c.split("/")[-1]} for c in children]})
+
+    # 完整根类目树（ERP 全部商品类目；当未指定类目节点时可作为根类目下钻入口）
+    all_paths: set[str] = set()
+    full_agg: dict[str, dict] = {}
+    for prod in products.values():
+        cat_text = prod.get("category") or ""
+        parts = [x.strip() for x in re.split(r"[/／>]", cat_text) if x.strip()]
+        for i in range(len(parts)):
+            path = "/".join(parts[:i + 1])
+            all_paths.add(path)
+            blk = full_agg.setdefault(path, {"count": 0, "prices": []})
+            blk["count"] += 1
+            if prod.get("price"):
+                blk["prices"].append(float(prod["price"]))
+
+    def _tree(prefix: str, level: int) -> list[dict]:
+        out_nodes = []
+        for path in sorted([p for p in all_paths if p.count("/") == level - 1 and (not prefix or p.startswith(prefix + "/"))]):
+            blk = full_agg.get(path, {"count": 0, "prices": []})
+            children = [] if (depth is not None and level >= int(depth)) else _tree(path, level + 1)
+            out_nodes.append({"node_id": "CAT-" + hashlib.sha1(path.encode("utf-8")).hexdigest()[:10],
+                              "path": path, "name": path.split("/")[-1], "level": level,
+                              "product_count": blk["count"],
+                              "avg_price": round(sum(blk["prices"]) / len(blk["prices"]), 2) if blk["prices"] else None,
+                              "bsr_benchmark": bsr_est, "estimated_category_size": _size_est(blk["count"], blk["prices"]),
+                              "children": children})
+        return out_nodes
+
+    root_tree = _tree("", 1)
     focus_node = next((n for n in nodes if n["path"] == focus_cats[0]), None)
     # 焦点类目库存与规模参考（真实 ERP 库存）
     focus_skus = set()
@@ -468,7 +644,7 @@ def _category_step(keyword: str, products: dict, selected: dict | None, sample: 
         {"label": "同类目 SKU", "value": f"{focus_node['product_count'] if focus_node else '—'} 个", "sub": "ERP 在册商品数"},
         {"label": "类目价格区间", "value": f"¥{focus_node['avg_price']:.2f}" if focus_node and focus_node["avg_price"] else "—", "sub": "均价（ERP 商品售价）"},
         {"label": "类目库存", "value": f"{inv_total:,} 件" if inv_total is not None else "—", "sub": "ERP 实时库存合计"},
-        {"label": "BSR 基准", "value": "未提供", "sub": "ERP/接口无 BSR 字段"},
+        {"label": "BSR 基准（估算）", "value": f"约 {bsr_est}" if bsr_est else "—", "sub": bsr_method},
     ]
     highlights += _platform_highlights(platforms)
     ok_ps = [p for p in platforms.values() if p.get("ok")]
@@ -483,11 +659,14 @@ def _category_step(keyword: str, products: dict, selected: dict | None, sample: 
     source = "ERP 商品类目树（真实数据）" + (" + " + " / ".join(f"{p['label']} 搜索" for p in ok_ps) if ok_ps else "")
     return _stage("category", "ok", source=source, confidence="Medium", summary=summary,
                   highlights=highlights,
-                  data={"focus_category": focus_cats[0], "focus_categories": focus_cats, "nodes": nodes,
-                        "focus": focus_node, "inventory_total": inv_total, "bsr_reference": None,
+                  data={"focus_category": focus_cats[0] if focus_cats else None, "focus_categories": focus_cats,
+                        "nodes": nodes, "root_tree": root_tree,
+                        "category_node_input": category_node, "depth": depth,
+                        "focus": focus_node, "inventory_total": inv_total, "bsr_reference": bsr_est,
+                        "bsr_benchmark_method": bsr_method,
                         "platforms": platforms, "platform_note": platform_cats.get("note"),
                         "platform_errors": platform_cats.get("errors") or []},
-                  notes=["类目节点来自 ERP 商品类目（真实数据）；BSR 基准与市场容量规模 ERP 未提供，本步骤不做估算",
+                  notes=["类目节点来自 ERP 商品类目（真实数据）；BSR 基准按样本评论中位数启发式估算、类目规模按在册SKU数×均价估算，均需用平台工具复核",
                          "Amazon 搜索结果页未提供类目路径，类目以 ERP 口径呈现"] + _platform_notes(platforms))
 
 
@@ -500,10 +679,24 @@ def _competitor_step(sample: list[dict], sample_source: str) -> dict:
     comps = []
     for s in sample[:20]:
         completeness = None
+        listing_quality = None
+        quality_components = {}
         if sample_source == "amazon":
             fields = [bool(s.get("title")), bool(s.get("image")), bool(s.get("price")), bool(s.get("rating") is not None),
                       bool(s.get("reviews") is not None), bool(s.get("url"))]
             completeness = round(sum(fields) / len(fields) * 100, 0)
+            title_len = len(str(s.get("title") or "").strip())
+            # FR-007：标题长度/图片/价格/评分/评论/链接；五点/视频/A+ 需详情页，当前未采集，明确记 0 并注明上限
+            quality_components = {
+                "title_length": 20 if 50 <= title_len <= 160 else (12 if title_len >= 25 else 5),
+                "image": 15 if s.get("image") else 0,
+                "price": 10 if s.get("price") else 0,
+                "rating": 15 if s.get("rating") is not None else 0,
+                "reviews": 15 if s.get("reviews") is not None else 0,
+                "url": 10 if s.get("url") else 0,
+                "bullets_video_aplus": 0,
+            }
+            listing_quality = round(sum(quality_components.values()), 0)
         rev_n = s.get("reviews")
         est_sales = round(rev_n * 0.5) if isinstance(rev_n, (int, float)) and rev_n > 0 else None
         comps.append({"id": s.get("id"), "asin": s.get("id"), "title": s.get("title"), "price": s.get("price"), "currency": s.get("currency"),
@@ -511,7 +704,9 @@ def _competitor_step(sample: list[dict], sample_source: str) -> dict:
                       "brand": s.get("brand"), "bsr": None, "estimated_sales": est_sales,
                       "estimated_sales_note": "按评论数 ×0.5 的启发式估算，非真实销量" if est_sales is not None else "缺评论数，无法估算",
                       "url": s.get("url"), "page_completeness": completeness,
-                      "listing_quality_score": completeness, "source": s.get("source")})
+                      "listing_quality_score": listing_quality, "listing_quality_components": quality_components,
+                      "listing_quality_note": "基于搜索结果卡片可见字段评分（满分 85，五点/视频/A+ 需详情页未采集）" if listing_quality is not None else None,
+                      "source": s.get("source")})
     prices = _price_stats([c["price"] for c in comps])
     ratings = [c["rating"] for c in comps if c["rating"]]
     reviews = [c["reviews"] for c in comps if c["reviews"] is not None]
@@ -533,7 +728,7 @@ def _competitor_step(sample: list[dict], sample_source: str) -> dict:
                        f"平均评分 {sum(ratings) / len(ratings):.2f}（{len(ratings)} 个有评分），搜索卡片字段完整度均值 {avg_comp:.0f}%。")
         else:
             summary = f"整理 {len(comps)} 个 Amazon 竞品样本（部分卡片缺少价格/评分，价格统计覆盖 {prices['count']} 个、评分覆盖 {len(ratings)} 个）。"
-        notes = ["页面完整度仅基于搜索结果卡片可获得的 6 个字段；卖点/视频/A+ 内容需进入详情页，本流程未采集",
+        notes = ["页面完整度仅基于搜索结果卡片可获得的 6 个字段；Listing 质量评分当前上限 85（五点/视频/A+ 需进入详情页，本流程未采集）",
                  "评论数为搜索结果展示值，可作热度参考，不等于真实销量"]
         status, source, conf = "ok", "Amazon 搜索（卡片字段）", _confidence_from_sample(len(comps))
     else:
@@ -559,11 +754,15 @@ def _competitor_step(sample: list[dict], sample_source: str) -> dict:
 # --------------------------------------------------------------------------
 # 第 5 步：评论分析
 # --------------------------------------------------------------------------
-def _review_step(sample: list[dict], sample_source: str, marketplace: str = "US") -> dict:
+def _review_step(sample: list[dict], sample_source: str, marketplace: str = "US",
+                 asins: list[str] | None = None, max_reviews: int | None = None) -> dict:
     ratings = [s["rating"] for s in sample if s.get("rating") is not None]
     reviews = [s["reviews"] for s in sample if s.get("reviews") is not None]
-    asins = list(dict.fromkeys(s.get("id") for s in sample if s.get("source") == "amazon" and s.get("id")))
-    fetched = reviews_mod.fetch_reviews(asins, marketplace) if asins else {
+    if asins:
+        asins = list(dict.fromkeys(str(a) for a in asins if a))
+    else:
+        asins = list(dict.fromkeys(s.get("id") for s in sample if s.get("source") == "amazon" and s.get("id")))
+    fetched = reviews_mod.fetch_reviews(asins, marketplace, max_reviews=max_reviews or reviews_mod.REVIEWS_PER_ASIN) if asins else {
         "ok": False, "reviews": [], "pages": [], "errors": [],
         "error": "缺少 Amazon ASIN，无法请求评论页",
     }
@@ -581,12 +780,30 @@ def _review_step(sample: list[dict], sample_source: str, marketplace: str = "US"
         "rated_reviews": star_total,
     }
     theme_counts = {"selling": Counter(), "pain": Counter()}
+
+    def _term_hit(term: str, text: str) -> bool:
+        term = str(term or "").lower().strip()
+        if not term:
+            return False
+        if re.fullmatch(r"[a-z0-9' -]+", term):
+            return re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", text) is not None
+        return term in text
+
     for row in review_rows:
+        try:
+            rating_val = float(row.get("rating")) if row.get("rating") is not None else None
+        except (TypeError, ValueError):
+            rating_val = None
+        if rating_val is None:
+            continue
+        # 好评（>=4 星）只提取卖点，差评（<=2 星）只提取痛点，中评不参与卖点/痛点计数
+        group = "selling" if rating_val >= 4 else ("pain" if rating_val <= 2 else None)
+        if not group:
+            continue
         text = f"{row.get('title') or ''} {row.get('body') or ''}".lower()
-        for group, topics in reviews_mod.REVIEW_TERMS.items():
-            for topic, terms in topics.items():
-                if any(term in text for term in terms):
-                    theme_counts[group][topic] += 1
+        for topic, terms in reviews_mod.REVIEW_TERMS.get(group, {}).items():
+            if any(_term_hit(term, text) for term in terms):
+                theme_counts[group][topic] += 1
     selling_points = [{"topic": topic, "count": count} for topic, count in theme_counts["selling"].most_common()]
     pain_points = [{"topic": topic, "count": count} for topic, count in theme_counts["pain"].most_common()]
     improvements = [
@@ -672,7 +889,9 @@ def _keyword_step(keyword: str, marketplace: str, sample: list[dict], sample_sou
 
     def add_kw(text: str, source: str, f: int = 0):
         text = re.sub(r"\s+", " ", str(text or "").strip().lower())
-        if not text or text in seen or len(text) < 3:
+        if not text or text in seen:
+            return
+        if source != "种子词" and len(text) < 3:
             return
         seen.add(text)
         if re.search(r"[\u4e00-\u9fff]", text):
@@ -695,7 +914,8 @@ def _keyword_step(keyword: str, marketplace: str, sample: list[dict], sample_sou
         add_kw(s, "Amazon 搜索建议", len(titles))
     if not suggestions:
         # FR-009 / 11.1 建议不可获取时使用预设扩展词兜底 + 样本标题高频短语
-        kw_en = kw0 if re.search(r"[a-z]", kw0) else None
+        kw_has_zh = bool(re.search(r"[一-鿿]", kw0))
+        kw_en = kw0 if (re.search(r"[a-z]", kw0) and not kw_has_zh) else None
         preset = ([f"best {kw_en}", f"{kw_en} for women", f"{kw_en} 2026", f"{kw_en} review", f"cheap {kw_en}"]
                   if kw_en else [f"{kw0} 推荐", f"{kw0} 2026", f"{kw0} 评价", f"{kw0} 平价"])
         source_parts.append("预设扩展词兜底")
@@ -735,11 +955,12 @@ def _keyword_step(keyword: str, marketplace: str, sample: list[dict], sample_sou
 # --------------------------------------------------------------------------
 # 第 7 步：利润测算
 # --------------------------------------------------------------------------
-def _profit_step(price_usd, cost_cny, fx_rate, weight_kg, extra_freight_cny, category, input_meta) -> tuple[dict, dict | None]:
+def _profit_step(price_usd, cost_cny, fx_rate, weight_kg, extra_freight_cny, category, input_meta,
+                 marketplace: str = "US") -> tuple[dict, dict | None]:
     p = fee_mod.estimate_profit(price_usd, cost_cny, fx_rate, weight_kg=weight_kg, extra_freight_cny=extra_freight_cny or 0.0,
                                 category=category,
                                 dimensions_cm=tuple(input_meta.get(k) or config.RESEARCH[f"profit_{k}"] for k in ("length_cm", "width_cm", "height_cm")),
-                                import_duty_rate=input_meta.get("import_duty_rate"))
+                                import_duty_rate=input_meta.get("import_duty_rate"), marketplace=marketplace)
     source_bits = [x for x in (input_meta.get("price_source"), input_meta.get("cost_source")) if x]
     highlights = [
         {"label": "售价 / 采购成本", "value": f"${p['price_usd']:.2f} / ¥{p['cost_cny']:.2f}",
@@ -767,7 +988,8 @@ def _profit_step(price_usd, cost_cny, fx_rate, weight_kg, extra_freight_cny, cat
 # --------------------------------------------------------------------------
 def _supplier_step(keyword: str, sku: str, cost_cny: float, fx_rate: float | None, trial_qty: int | None,
                    input_moq: int | None, quotes: list[dict], suppliers: list[dict], products: dict,
-                   force: bool = False, max_price_cny: float | None = None, max_moq: int | None = None) -> dict:
+                   force: bool = False, max_price_cny: float | None = None, max_moq: int | None = None,
+                   platform: str | None = None) -> dict:
     sup_by_name = {s.get("name"): s for s in suppliers}
     sup_by_code = {s.get("supplier_code"): s for s in suppliers}
     targets: list[dict] = []
@@ -784,7 +1006,21 @@ def _supplier_step(keyword: str, sku: str, cost_cny: float, fx_rate: float | Non
                 matched.append(q)
         targets = matched
         erp_scope = f"ERP 报价库 · 关键词「{keyword}」匹配"
-    enabled = [q for q in targets if q.get("enabled")]
+    today_str = config.today().isoformat()
+
+    def _quote_active(q: dict) -> bool:
+        status = str(q.get("status") or "").strip().lower()
+        if status and status not in ("effective", "active", "enabled", "ok", "启用", "生效"):
+            return False
+        valid_from = str(q.get("valid_from") or "").strip()[:10]
+        valid_to = str(q.get("valid_to") or "").strip()[:10]
+        if valid_from and valid_from > today_str:
+            return False
+        if valid_to and valid_to < today_str:
+            return False
+        return True
+
+    enabled = [q for q in targets if q.get("enabled") and _quote_active(q)]
 
     # ERP：同一供应商取最新版本
     latest: dict[str, dict] = {}
@@ -798,11 +1034,14 @@ def _supplier_step(keyword: str, sku: str, cost_cny: float, fx_rate: float | Non
         cur = (q.get("currency") or "").upper()
         if cur == "CNY":
             price_cny = price
-        elif fx_rate:
+        elif cur == "USD" and fx_rate:
             price_cny = round(price * fx_rate, 2) if price is not None else None
         else:
+            # 非 CNY/USD 币种不能套用 USD→CNY 汇率；标为不可比，等待对应汇率
             price_cny = None
         sup = sup_by_name.get(q.get("supplier_name")) or sup_by_code.get(q.get("supplier_code")) or {}
+        status_text = str(q.get("status") or "").strip()
+        status_label = {"effective": "生效", "active": "生效", "enabled": "启用"}.get(status_text.lower(), status_text or "启用")
         erp_cands.append({
             "source": "erp", "source_label": "ERP 报价库", "source_kind": "erp_quote",
             "quote_no": q.get("quote_no"), "supplier_name": q.get("supplier_name"), "supplier_code": q.get("supplier_code"),
@@ -811,7 +1050,7 @@ def _supplier_step(keyword: str, sku: str, cost_cny: float, fx_rate: float | Non
             "price_text": (f"¥{price:.2f}" if cur == "CNY" and price is not None else (f"${price:.2f}" if cur == "USD" and price is not None else (f"{price} {cur}" if price is not None else ""))),
             "unit_price_cny": price_cny, "moq": q.get("minimum_quantity"), "lead_days": q.get("lead_days"),
             "valid_from": q.get("valid_from"), "valid_to": q.get("valid_to"), "version": q.get("version"),
-            "enabled": q.get("enabled"), "status": q.get("status"), "status_label": "启用",
+            "enabled": q.get("enabled"), "status": q.get("status"), "status_label": status_label,
             "minimum_amount": q.get("minimum_amount"), "is_latest": True,
             "product_url": "", "supplier_url": "", "match_type": "sku" if sku else "keyword",
         })
@@ -821,11 +1060,13 @@ def _supplier_step(keyword: str, sku: str, cost_cny: float, fx_rate: float | Non
     external: dict[str, Any] = {}
     if bool(config.CRAWLER.get("supplier_enabled", True)):
         try:
+            platform_filter = [p.strip() for p in str(platform or "").lower().replace("alibaba.com", "alibaba").split(",") if p.strip()]
             external = suppliers_crawl.search(
                 keyword=keyword,
                 product_name=((products.get(sku) or {}).get("name") if sku else ""),
                 fx_rate=fx_rate,
                 force=force,
+                platforms=platform_filter or None,
             )
         except Exception as exc:  # noqa: BLE001
             external = {"ok": False, "items": [], "sources": {}, "degraded": True,
@@ -926,11 +1167,21 @@ def _supplier_step(keyword: str, sku: str, cost_cny: float, fx_rate: float | Non
     erp_best = erp_comparable[0] if erp_comparable else None
     ext_best = ext_comparable[0] if ext_comparable else None
     lowest = comparable[0] if comparable else None
-    # 资金占用优先用 ERP 最低报价（外部搜索价可能对应不同规格）；仅外部命中时用外部最低价并标注
-    cap_best = erp_best or ext_best
+    # 资金占用优先用 ERP 最低报价（外部搜索价可能对应不同规格）；若用户给了 MOQ 上限，优先选择 MOQ 不大于它的报价
+    pool = erp_comparable if erp_comparable else ext_comparable
+    if input_moq:
+        fitting = [c for c in pool if c.get("moq") and int(c["moq"]) <= input_moq]
+        cap_best = fitting[0] if fitting else (pool[0] if pool else None)
+    else:
+        cap_best = pool[0] if pool else None
     cap_basis = "ERP 最低报价" if erp_best else ("外部实时最低报价（线索）" if ext_best else "输入成本")
     cap_cost = cap_best["unit_price_cny"] if cap_best else cost_cny
-    cap_moq = (input_moq or (cap_best["moq"] if cap_best and cap_best.get("moq") else (min(moqs) if moqs else None)))
+    if cap_best and cap_best.get("moq"):
+        cap_moq = int(cap_best["moq"])
+        if input_moq and int(input_moq) >= cap_moq:
+            cap_moq = int(input_moq)
+    else:
+        cap_moq = input_moq or (min(moqs) if moqs else None)
     capital = fee_mod.capital_occupation(cap_cost, cap_moq, trial_qty) if cap_cost else None
 
     erp_enabled_count = len(enabled)
@@ -996,7 +1247,8 @@ def _supplier_step(keyword: str, sku: str, cost_cny: float, fx_rate: float | Non
 # 第 9 步：综合评分
 # --------------------------------------------------------------------------
 def _score_step(kw: str, mp: str, sku: str, sample: list, sample_source: str, trend: dict, market_stats: dict,
-                comp_price: dict, profit: dict | None, supplier: dict | None, category: dict, aborted_at: str | None, abort_reason: str | None) -> dict:
+                comp_price: dict, profit: dict | None, supplier: dict | None, category: dict, aborted_at: str | None, abort_reason: str | None,
+                assumptions: dict | None = None) -> dict:
     weights = dict(config.RESEARCH["weights"])
     dims: list[dict] = []
 
@@ -1058,11 +1310,16 @@ def _score_step(kw: str, mp: str, sku: str, sample: list, sample_source: str, tr
                  "confidence": conf, "reason": reason})
 
     # 盈利
-    if profit:
+    default_basis = bool(assumptions and (
+        str(assumptions.get("price_source") or "").startswith("默认")
+        or str(assumptions.get("cost_source") or "").startswith("默认")))
+    if profit and not default_basis:
         m = float(profit.get("net_margin") or 0)
         score = _clip(m / 0.35 * 100, 0, 100)
         conf = "Medium"
         reason = f"净利率 {m * 100:.1f}% ÷ 35% × 100（售价 ${profit['price_usd']:.2f}，总成本 ${profit['total_cost_usd']:.2f}，目标 {profit['target_margin'] * 100:.0f}%）"
+    elif profit and default_basis:
+        score, conf, reason = None, "Low", "利润测算使用默认示例售价/成本，不参与评分；请补充实际售价/成本或关联 ERP SKU"
     else:
         score, conf, reason = None, "Low", "利润测算未完成，盈利维度不计入"
     dims.append({"key": "profit", "name": "盈利能力", "weight": weights["profit"], "score": round(score, 1) if score is not None else None,
@@ -1123,16 +1380,30 @@ def _score_step(kw: str, mp: str, sku: str, sample: list, sample_source: str, tr
         grade = "C"
     else:
         grade = "D"
+    raw_grade = grade
+    missing_count = len(missing)
+    # 数据完整性约束：缺失 1 维最高 B；缺失 ≥2 维最高 C 且不得给 go
+    if missing_count >= 1 and grade == "A":
+        grade = "B"
+    if missing_count >= 2 and grade in ("A", "B"):
+        grade = "C"
     if aborted_at:
         recommendation = "放弃 / 暂缓（流程提前终止）"
         action = "abandon"
-    elif total >= 80:
+    elif missing_count >= 2:
+        if total >= 50:
+            recommendation = f"谨慎（数据不足：缺失 {'、'.join(missing)}，补齐后再评估）"
+            action = "caution"
+        else:
+            recommendation = "不建议（数据不足且综合得分偏低）"
+            action = "abandon"
+    elif grade == "A":
         recommendation = "进入（强烈推荐，建议打样与询价验证）"
         action = "go"
-    elif total >= 65:
+    elif grade == "B":
         recommendation = "推荐（先小批量试销/询价，补齐低分项）"
         action = "go"
-    elif total >= 50:
+    elif grade == "C":
         recommendation = "谨慎（补齐数据后再评估）"
         action = "caution"
     else:
@@ -1143,14 +1414,16 @@ def _score_step(kw: str, mp: str, sku: str, sample: list, sample_source: str, tr
                    + "、".join(f"{d['name']} {int(d['weight'] * 100)}%" for d in dims)
                    + " 加权" + (f"；缺失维度 {('、'.join(missing))} 已剔除并重新归一化权重" if missing else "")
                    + (f"；低分项：{'、'.join(lows)}" if lows else "") + "。")
+    if raw_grade != grade:
+        explanation += f" 因缺失 {missing_count} 个维度，等级由 {raw_grade} 下调为 {grade}，不得给 A/go。"
     if aborted_at:
         explanation += f" 流程在第 {aborted_at} 步提前终止：{abort_reason}"
-    data = {"total": total, "grade": grade, "action": action, "recommendation": recommendation,
+    data = {"total": total, "grade": grade, "grade_raw": raw_grade, "action": action, "recommendation": recommendation,
             "dims": dims, "missing_dims": missing,
             "aborted": bool(aborted_at), "abort_reason": abort_reason, "aborted_at": aborted_at,
             "explanation": explanation,
-            "grade_rule": "A ≥ 80（强烈推荐）；B 65–79.9（推荐）；C 50–64.9（谨慎）；D < 50（不建议）",
-            "recommendation_rule": "go / caution / abandon；流程提前终止 → abandon",
+            "grade_rule": "A ≥ 80（强烈推荐）；B 65–79.9（推荐）；C 50–64.9（谨慎）；D < 50（不建议）；缺失≥1维最高 B，缺失≥2维最高 C 且不得 go",
+            "recommendation_rule": "go / caution / abandon；流程提前终止 → abandon；缺失≥2维 → caution/abandon",
             "weights": weights}
     highlights = [
         {"label": "综合得分", "value": f"{total} / 100", "sub": f"{grade} 级 · {recommendation}"},
@@ -1169,10 +1442,11 @@ def _score_step(kw: str, mp: str, sku: str, sample: list, sample_source: str, tr
 # --------------------------------------------------------------------------
 # 编排入口
 # --------------------------------------------------------------------------
-def run_research(params: dict[str, Any]) -> dict[str, Any]:
+def run_research(params: dict[str, Any], progress_id: str | None = None) -> dict[str, Any]:
     keyword = str(params.get("keyword") or "").strip()
     if not keyword:
         raise ValueError("keyword 不能为空")
+    progress_start(progress_id)
     marketplace = str(params.get("marketplace") or config.RESEARCH["default_marketplace"]).upper()
     if marketplace not in ("US", "UK", "DE", "JP", "CA"):
         marketplace = "US"
@@ -1242,6 +1516,10 @@ def run_research(params: dict[str, Any]) -> dict[str, Any]:
     trial_qty = inp("trial_qty", 100, int)
     extra_freight = inp("extra_freight_cny", 0.0)
     max_keywords = inp("max_keywords", None, int)
+    max_reviews = inp("max_reviews", None, int)
+    platform_filter = str(params.get("platform") or "").strip() or None
+    category_node = str(params.get("category_node") or params.get("category") or "").strip() or None
+    category_depth = inp("depth", None, int)
     length_cm = inp("length_cm", None)
     width_cm = inp("width_cm", None)
     height_cm = inp("height_cm", None)
@@ -1269,11 +1547,14 @@ def run_research(params: dict[str, Any]) -> dict[str, Any]:
     profit: dict | None = None
 
     # 1 市场概览
+    progress_mark(progress_id, "market", "running")
     market_stage, sample, sample_source = _market_step(keyword, marketplace, products, selected)
+    progress_mark_stage(progress_id, market_stage)
     stages.append(market_stage); stage_map["market"] = market_stage
     market_stats = market_stage["data"].get("stats") or {}
 
     # 2 趋势分析
+    progress_mark(progress_id, "trend", "running")
     try:
         trend_res = trends_mod.fetch(keyword, marketplace, timeframe, force=force)
     except Exception as exc:  # noqa: BLE001
@@ -1311,6 +1592,7 @@ def run_research(params: dict[str, Any]) -> dict[str, Any]:
                                "fallback": fallback, "error": trend_res.get("error"), "timeframe": timeframe,
                                "marketplace": marketplace, "keyword": keyword},
                          notes=t_notes, error=trend_res.get("error") if fallback else None)
+    progress_mark_stage(progress_id, trend_stage)
     stages.append(trend_stage); stage_map["trend"] = trend_stage
 
     remaining = ["category", "competitor", "review", "keyword", "profit", "supplier"]
@@ -1325,24 +1607,35 @@ def run_research(params: dict[str, Any]) -> dict[str, Any]:
     if aborted_at:
         for k in remaining:
             stage_map[k] = _skipped(k, abort_reason)
+            progress_mark_stage(progress_id, stage_map[k])
     else:
+        progress_mark(progress_id, "category", "running")
         cat_stage = _category_step(keyword, products, selected, sample, sample_source == "amazon",
-                                   fx_rate=fx_rate, force=force)
+                                   fx_rate=fx_rate, force=force, category_node=category_node, depth=category_depth)
         stage_map["category"] = cat_stage
+        progress_mark_stage(progress_id, cat_stage)
 
         # 4 竞品分析
+        progress_mark(progress_id, "competitor", "running")
         comp_stage = _competitor_step(sample, sample_source)
         stage_map["competitor"] = comp_stage
+        progress_mark_stage(progress_id, comp_stage)
 
-        # 5 评论分析
-        rev_stage = _review_step(sample, sample_source, marketplace)
+        # 5 评论分析（FR-003：复用竞品阶段提取的 ASIN 列表）
+        progress_mark(progress_id, "review", "running")
+        comp_asins = ((comp_stage.get("data") or {}).get("asins") or [])
+        rev_stage = _review_step(sample, sample_source, marketplace, asins=comp_asins or None, max_reviews=max_reviews)
         stage_map["review"] = rev_stage
+        progress_mark_stage(progress_id, rev_stage)
 
         # 6 关键词研究
+        progress_mark(progress_id, "keyword", "running")
         kw_stage = _keyword_step(keyword, marketplace, sample, sample_source, products, selected, max_keywords=max_keywords)
         stage_map["keyword"] = kw_stage
+        progress_mark_stage(progress_id, kw_stage)
 
         # 7 利润测算
+        progress_mark(progress_id, "profit", "running")
         profit = None
         if fx_rate:
             profit_stage, profit = _profit_step(price_usd, cost_cny, fx_rate, weight_kg, extra_freight,
@@ -1352,8 +1645,10 @@ def run_research(params: dict[str, Any]) -> dict[str, Any]:
                                                   "extra_freight_cny": extra_freight, "fx_rate": fx_rate,
                                                   "length_cm": length_cm, "width_cm": width_cm, "height_cm": height_cm,
                                                   "import_duty_rate": import_duty_rate,
-                                                  "fx_source": "ERP /api/v1/exchange-rates（USD→CNY）"})
+                                                  "marketplace": marketplace,
+                                                  "fx_source": "ERP /api/v1/exchange-rates（USD→CNY）"}, marketplace=marketplace)
             stage_map["profit"] = profit_stage
+            progress_mark_stage(progress_id, profit_stage)
             if not profit["meets_target"] and not aborted_at:
                 aborted_at = "7 · 利润测算"
                 abort_reason = f"净利率 {profit['net_margin'] * 100:.1f}% 低于目标 {profit['target_margin'] * 100:.0f}%，按业务规则提前终止后续阶段"
@@ -1361,23 +1656,30 @@ def run_research(params: dict[str, Any]) -> dict[str, Any]:
             stage_map["profit"] = _stage("profit", "failed", source="ERP 汇率", confidence="Low",
                                          summary="ERP 未提供 USD→CNY 汇率，无法完成利润测算；流程终止。",
                                          notes=["请检查 /api/v1/exchange-rates 是否包含 USD→CNY 生效汇率"], error="缺少 USD→CNY 汇率")
+            progress_mark_stage(progress_id, stage_map["profit"])
             aborted_at = "7 · 利润测算"
             abort_reason = "缺少 USD→CNY 汇率，无法测算利润"
 
         # 8 供应商寻源
         if aborted_at:
             stage_map["supplier"] = _skipped("supplier", abort_reason)
+            progress_mark_stage(progress_id, stage_map["supplier"])
             supplier_stage = None
         else:
+            progress_mark(progress_id, "supplier", "running")
             supplier_stage = _supplier_step(keyword, sku, cost_cny, fx_rate, trial_qty, input_moq, quotes, suppliers, products,
-                                            force=force, max_price_cny=max_price_cny, max_moq=max_moq)
+                                            force=force, max_price_cny=max_price_cny, max_moq=max_moq, platform=platform_filter)
             stage_map["supplier"] = supplier_stage
+            progress_mark_stage(progress_id, supplier_stage)
 
     # 9 综合评分
+    progress_mark(progress_id, "score", "running")
     score_stage = _score_step(keyword, marketplace, sku, sample, sample_source, trend_stage["data"], market_stats,
                               ((stage_map.get("competitor") or {}).get("data") or {}).get("price") or {}, profit, stage_map.get("supplier"),
-                              stage_map.get("category", {}).get("data") or {}, aborted_at, abort_reason)
+                              stage_map.get("category", {}).get("data") or {}, aborted_at, abort_reason,
+                              assumptions={"price_source": price_source, "cost_source": cost_source})
     stage_map["score"] = score_stage
+    progress_mark_stage(progress_id, score_stage)
     ordered = [stage_map[k] for k, _, _ in STAGE_NAMES]
     score = score_stage["data"]
 
@@ -1399,6 +1701,7 @@ def run_research(params: dict[str, Any]) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         result["report_markdown"] = "（报告生成失败，请查看各阶段 JSON 数据）"
     _save_run(result)
+    progress_finish(progress_id, result)
     return result
 
 

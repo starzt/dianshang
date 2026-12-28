@@ -61,6 +61,21 @@ def load_orders_window(date_from: str, date_to: str):
     return _ds.load_orders_window(date_from, date_to)
 
 
+def parse_sales_rows(rows):
+    return _ds.parse_sales_rows(rows)
+
+
+def local_purchase_orders(limit: int = 200):
+    """本地状态库中由供应链计划生成的采购单（非 ERP 数据，仅只读展示/单笔核对）。"""
+    from shared.infrastructure import local_purchase_orders as _lpo
+    return _lpo.list_orders(limit=limit)
+
+
+def local_purchase_order(order_no: str):
+    from shared.infrastructure import local_purchase_orders as _lpo
+    return _lpo.get_order(order_no)
+
+
 def load_sku_profit(sku: str, date_from: str, date_to: str):
     return client().get("/api/v1/sales-report", {
         "kind": "profit", "granularity": "month", "sku": sku,

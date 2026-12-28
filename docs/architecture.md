@@ -1,6 +1,6 @@
 # 架构说明（DDD 限界上下文 + 分层）
 
-参考 `ai-assistant-platform` 的模块化单体结构，本项目把所有业务能力拆为六个限界上下文，
+参考 `ai-assistant-platform` 的模块化单体结构，本项目把所有业务能力拆为五个限界上下文，
 每个上下文内部严格分层，上下文之间不互相导入，跨上下文通过 `contracts/` 与 `composition/` 装配。
 
 ## 1. 模块地图
@@ -10,7 +10,7 @@ api/            HTTP 协议适配（标准库 ThreadingHTTPServer）：只做路
 composition/    组合根：Agent 注册中心、跨上下文总览读模型、验收评测编排
 contracts/      跨上下文契约：BaseAgent / AgentResult / AgentError（统一输入输出与护栏兜底）
 shared/         共享叶子：common（护栏、文本清洗）、infrastructure（配置/ERP/数据集/状态库/LLM）
-contexts/       六个限界上下文（每个均含 domain / application / infrastructure / interface）
+contexts/       五个限界上下文（每个均含 domain / application / infrastructure / interface）
 ```
 
 ## 2. 限界上下文
@@ -22,7 +22,6 @@ contexts/       六个限界上下文（每个均含 domain / application / infr
 | `supply_chain` | 供应链计划 | `planning.py`（补货公式/停止条件）、`supplier.py`（合规过滤+加权评分）、`control.py`（风险分级/审批状态机/账本/RBAC/策略版本）、`classification.py`、`gold.py`（测试金样） | `orchestrator.py`（检查点编排）、`service.py`（ERP 诊断+计划动作） | `repository.py`（ERP 库存/补货/货件/采购/报价） | `agent.py` → `SupplyChainAgent` |
 | `finance` | 利润与对账 | `profit.py`（四类口径、扣费范围表、Decimal 利润桥、汇率方向、多 SKU、敏感性与差异表、证据化解释） | `service.py`（对账/单笔核对/利润动作） | `repository.py`（应付/应收/发票/汇率/订单） | `agent.py` → `FinanceAgent` |
 | `advertising` | 广告与经营 | `metrics.py`（漏斗指标、加权合计、归因/币种分组、诊断、盈亏线、联合决策卡、实验单、拒绝阻断） | `service.py`（总览/策略/预算/新能力动作） | `repository.py`（ad-report/ad-traffic） | `agent.py` → `AdvertisingAgent` |
-| `forecast` | 销量预测（附加） | `model.py`（周内因子、EW 水平、动量、区间） | `service.py`（窗口构建、回测、置信度） | `repository.py`（订单窗口/商品） | `agent.py` → `ForecastAgent` |
 
 ## 3. 依赖规则
 

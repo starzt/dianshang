@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import ssl
 import threading
 import time
@@ -49,6 +50,8 @@ class ERPClient:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._token: str | None = None
         self._token_exp: float = 0.0
+        self._login_blocked_until: float = 0.0
+        self._last_login_error: ERPError | None = None
         self._lock = threading.RLock()
         self._mem: dict[str, tuple[float, dict]] = {}
         self._ssl = None if config.ERP["verify_ssl"] else ssl._create_unverified_context()
@@ -70,8 +73,34 @@ class ERPClient:
         except Exception:  # noqa: BLE001 - 无有效 token 时重新登录
             self._token = None
 
+    @staticmethod
+    def _retry_after_seconds(exc: urllib.error.HTTPError, raw: str) -> int:
+        """解析 429 的 Retry-After / 中文冷却提示；默认 300 秒。"""
+        try:
+            v = exc.headers.get("Retry-After") if exc.headers else None
+            if v and str(v).strip().isdigit():
+                return max(1, int(str(v).strip()))
+        except Exception:  # noqa: BLE001
+            pass
+        m = re.search(r"(\d+)\s*(分钟|分|秒)", raw or "")
+        if m:
+            n = int(m.group(1))
+            return max(1, n * 60 if m.group(2).startswith("分") else n)
+        return 300
+
     def _login(self) -> str:
-        """POST /api/auth-server/oauth/access-token 获取 access_token（唯一允许的 POST）。"""
+        """POST /api/auth-server/oauth/access-token 获取 access_token（唯一允许的 POST）。
+
+        失败保护：缺少凭据时不发请求；429/401 进入冷却并复用上次错误，避免并发或重复请求放大限流。
+        """
+        if not self.app_id or not self.app_secret:
+            raise ERPError("ERP 凭据未配置：请在环境变量或项目根目录 .env 中设置 ERP_APP_ID / ERP_APP_SECRET",
+                           503, code="ERP_CREDENTIALS_MISSING", path=config.ERP_TOKEN_PATH)
+        now = time.time()
+        if now < self._login_blocked_until and self._last_login_error is not None:
+            wait = max(1, int(self._login_blocked_until - now) + 1)
+            raise ERPError(f"{self._last_login_error.message}（登录冷却中，请约 {wait} 秒后重试）",
+                           self._last_login_error.status, code=self._last_login_error.code, path=config.ERP_TOKEN_PATH)
         url = self.base_url + config.ERP_TOKEN_PATH
         body = json.dumps({"appId": self.app_id, "appSecret": self.app_secret}).encode("utf-8")
         req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})
@@ -80,24 +109,32 @@ class ERPClient:
                 payload = json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", "replace")
-            raise ERPError(f"ERP 登录失败（HTTP {exc.code}）：{raw[:200]}", exc.code, path=config.ERP_TOKEN_PATH) from None
+            err = ERPError(f"ERP 登录失败（HTTP {exc.code}）：{raw[:200]}", exc.code, path=config.ERP_TOKEN_PATH)
+            self._last_login_error = err
+            if exc.code == 429:
+                self._login_blocked_until = now + self._retry_after_seconds(exc, raw)
+            elif exc.code in (401, 403):
+                self._login_blocked_until = now + 30
+            raise err from None
+        except ERPError:
+            raise
         except Exception as exc:  # noqa: BLE001
-            raise ERPError(f"ERP 登录请求失败：{type(exc).__name__}: {exc}", 0, path=config.ERP_TOKEN_PATH) from None
+            err = ERPError(f"ERP 登录请求失败：{type(exc).__name__}: {exc}", 0, path=config.ERP_TOKEN_PATH)
+            self._last_login_error = err
+            self._login_blocked_until = now + 10
+            raise err from None
         if payload.get("code") not in (0, None) or not (payload.get("data") or {}).get("access_token"):
-            raise ERPError(f"ERP 登录返回异常：{str(payload)[:200]}", 0, code=payload.get("code"), path=config.ERP_TOKEN_PATH)
+            err = ERPError(f"ERP 登录返回异常：{str(payload)[:200]}", 0, code=payload.get("code"), path=config.ERP_TOKEN_PATH)
+            self._last_login_error = err
+            raise err
         data = payload["data"]
         token = data["access_token"]
         expires_in = float(data.get("expires_in") or 7200)
         expires_at = time.time() + max(60.0, expires_in - 120)
         self._token, self._token_exp = token, expires_at
-        try:
-            self._token_file.write_text(json.dumps({
-                "access_token": token, "expires_at": expires_at, "base_url": self.base_url,
-                "obtained_at": _now_iso(), "user": data.get("user", {}), "role": data.get("role"),
-                "token_type": data.get("token_type", "Bearer"), "expires_in": expires_in,
-            }, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            pass
+        self._login_blocked_until = 0.0
+        self._last_login_error = None
+        # §12.3：Token 仅保存在进程内存，不再明文写入磁盘缓存
         return token
 
     def token(self, force: bool = False) -> str:
@@ -105,6 +142,13 @@ class ERPClient:
             if force or not self._token or time.time() >= self._token_exp:
                 return self._login()
             return self._token
+
+    def refresh_token(self, seen_token: str | None) -> str:
+        """单飞刷新：若其他请求已刷新出不同的新 token，则直接复用，避免并发重复登录。"""
+        with self._lock:
+            if self._token and self._token != seen_token and time.time() < self._token_exp:
+                return self._token
+            return self._login()
 
     # ------------------------------------------------------------------
     # 底层请求（只读保护）
@@ -135,7 +179,7 @@ class ERPClient:
             except urllib.error.HTTPError as exc:
                 raw = exc.read().decode("utf-8", "replace")
                 if exc.code == 401 and attempt == 0:
-                    self.token(force=True)
+                    self.refresh_token(tok)
                     continue
                 try:
                     body = json.loads(raw)

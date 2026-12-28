@@ -30,6 +30,7 @@ class AdvertisingAgent(BaseAgent):
         "joint_card": {"label": "库存与广告联合决策卡", "description": "可售天数、补货 ETA 与备选动作（FR-064）"},
         "mode_decision": {"label": "经营模式决策", "description": "铺货 / 精品 / 品牌差异化决策框架（FR-065）"},
         "experiment": {"label": "单变量实验单", "description": "唯一主改动、停止线、负责人与回退动作（FR-066/067）"},
+        "list_experiments": {"label": "实验单列表", "description": "查看实验单与 L2 审批历史", "params": {"status": "可选，按审批状态筛选"}},
         "brand_split": {"label": "品牌词分离", "description": "品牌词与非品牌词分开解读（FR-068）"},
         "search_term_review": {"label": "搜索词审核", "description": "无适用规则转人工，不自动批量否定（FR-069）"},
         "data_quality": {"label": "数据质量反例", "description": "识别漏数/窗口币种过滤等完整性问题（FR-070）"},
@@ -39,7 +40,7 @@ class AdvertisingAgent(BaseAgent):
     }
 
     def __init__(self) -> None:
-        self._service = AdvertisingService()
+        self._service = AdvertisingService(persist=True)
 
     def handle(self, action: str, payload: dict[str, Any], session_id: str | None) -> AgentResult:
         return self._service.handle(action, payload, session_id)

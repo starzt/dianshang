@@ -60,11 +60,15 @@ def knowledge_search_payload(body: dict[str, Any], api_key: str | None) -> dict[
     query = str(body.get("query") or "").strip()
     if not query:
         raise AgentError("INVALID_PAYLOAD", "query 不能为空", 400)
-    limit = min(50, max(1, int(body.get("limit") or 5)))
+    try:
+        limit = min(50, max(1, int(body.get("limit") or 5)))
+    except (TypeError, ValueError):
+        raise AgentError("INVALID_PAYLOAD", "limit 必须为整数", 400)
+    as_of = str(body.get("as_of") or config.today().isoformat())
     slices = _load_slices()
     _acquire()
     try:
-        res = kn_mod.search_hits(query, slices, role=ident["role"], limit=limit)
+        res = kn_mod.search_hits(query, slices, role=ident["role"], limit=limit, as_of=as_of)
     finally:
         _SEMAPHORE.release()
     return {"ok": True, "role": ident["role"], **res}
@@ -80,6 +84,8 @@ def knowledge_status_payload(api_key: str | None) -> dict[str, Any]:
 def documents_payload(api_key: str | None) -> dict[str, Any]:
     ident = _identity_from_api_key(api_key)
     slices = _load_slices()
+    if ident["role"] == "student":
+        slices = [s for s in slices if str(s.get("role") or "student").lower() == "student"]
     docs = sorted({str(s.get("source") or "") for s in slices if s.get("source")})
     return {"ok": True, "role": ident["role"], "documents": [{"name": d} for d in docs]}
 
@@ -91,6 +97,8 @@ def document_payload(name: str, api_key: str | None) -> dict[str, Any]:
         raise AgentError("NOT_FOUND", f"未找到资料：{name}", 404)
     if ident["role"] == "student":
         slices = [s for s in slices if str(s.get("role") or "student") == "student"]
+        if not slices:
+            raise AgentError("NOT_FOUND", f"未找到资料：{name}", 404)
     return {"ok": True, "role": ident["role"], "name": name, "slices": slices}
 
 
@@ -103,5 +111,9 @@ def warehouse_tables_payload(api_key: str | None) -> dict[str, Any]:
         for item in names:
             name = item["name"]
             cnt = rows(conn, f"SELECT COUNT(*) AS n FROM \"{name}\"")
-            tables.append({"name": name, "rows": int(cnt[0]["n"]) if cnt else 0})
+            cols = rows(conn, f"PRAGMA table_info(\"{name}\")")
+            sample = rows(conn, f"SELECT * FROM \"{name}\" LIMIT 5")
+            tables.append({"name": name, "rows": int(cnt[0]["n"]) if cnt else 0,
+                           "fields": [{"name": c.get("name"), "type": c.get("type")} for c in cols],
+                           "sample": sample})
     return {"ok": True, "role": ident["role"], "tables": tables}

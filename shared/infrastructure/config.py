@@ -12,6 +12,38 @@ from datetime import datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+
+
+def _load_dotenv(path: Path) -> None:
+    """加载项目根目录 .env（不覆盖已存在的进程环境变量；.env 已被 .gitignore 忽略）。"""
+    if not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].strip()
+        os.environ.setdefault(key, value)
+
+
+_load_dotenv(BASE_DIR / ".env")
+
 DATA_DIR = BASE_DIR / "data"
 CACHE_DIR = DATA_DIR / "cache"
 WEB_DIR = BASE_DIR / "web"
@@ -24,8 +56,9 @@ STATE_DB_PATH = Path(os.environ.get("DIANSHANG_STATE_DB", str(DATA_DIR / "app_st
 # --------------------------------------------------------------------------
 ERP = {
     "base_url": os.environ.get("ERP_BASE_URL", "https://47.107.76.124/lingxing-erp").rstrip("/"),
-    "app_id": os.environ.get("ERP_APP_ID", "admin"),
-    "app_secret": os.environ.get("ERP_APP_SECRET", "admin"),
+    # §12.3：ERP 凭据从进程环境变量或本地 .env 读取，不在代码中硬编码默认账号密码
+    "app_id": os.environ.get("ERP_APP_ID", ""),
+    "app_secret": os.environ.get("ERP_APP_SECRET", ""),
     "verify_ssl": os.environ.get("ERP_VERIFY_SSL", "0") in ("1", "true", "True"),
     "timeout": float(os.environ.get("ERP_TIMEOUT", "90")),
     "cache_enabled": os.environ.get("ERP_CACHE", "1") not in ("0", "false", "False"),
@@ -130,6 +163,19 @@ RESEARCH = {
         "oversize_weight_kg": 0.9, "oversize_max_cm": [35.0, 25.0, 18.0],
         "import_duty_rate": 0.0,
     },
+}
+
+RESEARCH["fee_tables"] = {
+    "US": RESEARCH["fee_table"],
+    # 以下为非美站点测算参考表（估算口径，正式决策须以对应站点费率与当地政策为准）
+    "UK": {**RESEARCH["fee_table"], "referral_rate": 0.15, "referral_min": 0.25, "fba_base": 3.50, "fba_per_kg": 0.60,
+           "storage_per_unit": 0.30, "fba_small_standard": 2.50, "fba_oversize_base": 5.50, "import_duty_rate": 0.20},
+    "DE": {**RESEARCH["fee_table"], "referral_rate": 0.15, "referral_min": 0.25, "fba_base": 3.40, "fba_per_kg": 0.60,
+           "storage_per_unit": 0.30, "fba_small_standard": 2.30, "fba_oversize_base": 5.20, "import_duty_rate": 0.19},
+    "JP": {**RESEARCH["fee_table"], "referral_rate": 0.10, "referral_min": 0.30, "fba_base": 2.50, "fba_per_kg": 0.40,
+           "storage_per_unit": 0.25, "fba_small_standard": 1.80, "fba_oversize_base": 4.00, "import_duty_rate": 0.10},
+    "CA": {**RESEARCH["fee_table"], "referral_rate": 0.15, "referral_min": 0.30, "fba_base": 4.20, "fba_per_kg": 0.70,
+           "storage_per_unit": 0.30, "fba_small_standard": 2.80, "fba_oversize_base": 6.00, "import_duty_rate": 0.05},
 }
 
 # 爬虫配置（沿用爬虫脚本默认值，可由环境变量覆盖）

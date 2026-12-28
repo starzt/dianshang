@@ -30,6 +30,8 @@ class SelectionAgent(BaseAgent):
         "history": {"label": "调研历史", "description": "最近 12 次调研摘要"},
         "get_run": {"label": "读取报告", "description": "按 run_id 读取某次调研完整报告", "params": {"run_id": "如 RS20261224xxxx"}},
         "options": {"label": "演示示例", "description": "默认示例提问（真实 ERP SKU/类目/报价）与参数说明"},
+        "progress": {"label": "调研阶段进度", "description": "按 progress_id 查询九步流程实时阶段状态（运行中/完成/失败/跳过，FR-017）",
+                     "params": {"progress_id": "ask/research 传入的进度标识"}},
     }
 
     def __init__(self) -> None:

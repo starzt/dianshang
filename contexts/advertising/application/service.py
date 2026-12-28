@@ -21,6 +21,7 @@ from shared.infrastructure.erp import ERPError
 from contracts.agent import AgentError, AgentResult
 from contexts.advertising.domain import metrics as ads_metrics
 from contexts.advertising.infrastructure import repository as ds
+from contexts.advertising.infrastructure import state_store as ad_store
 
 ACTION_META = {
     "scale": {"label": "高效·可加预算", "tone": "success"},
@@ -59,6 +60,9 @@ def _i(v, d=0) -> int:
 def _classify(acos, sales, spend) -> str:
     if sales <= 0:
         return "pause" if spend > 0 else "keep"
+    if acos is None:
+        # 零花费/零分母：ACOS 不可计算，不做低效结论
+        return "keep"
     if acos <= 0.20:
         return "scale"
     if acos <= 0.30:
@@ -66,6 +70,90 @@ def _classify(acos, sales, spend) -> str:
     if acos <= 0.45:
         return "optimize"
     return "reduce"
+
+
+# 广告关键词中文翻译词典：前端展示时在原词后附中文；未收录词保留原词，不编造含义
+_KEYWORD_PHRASE_ZH = {
+    "casual clothing": "休闲服装",
+    "women casual clothing": "女式休闲服装",
+    "stretch pants": "弹力裤",
+    "women stretch pants": "女式弹力裤",
+    "summer dress": "夏季连衣裙",
+    "women summer dress": "女式夏季连衣裙",
+    "midi skirt": "中长半身裙",
+    "women midi skirt": "女式中长半身裙",
+    "t shirt": "T恤",
+    "t-shirts": "T恤",
+    "pet water fountain": "宠物饮水机",
+}
+_KEYWORD_WORD_ZH = {
+    "women": "女式", "woman": "女式", "womens": "女式", "men": "男式", "mens": "男式",
+    "girls": "女童", "boys": "男童", "kids": "儿童", "baby": "婴儿", "pet": "宠物", "cat": "猫",
+    "dog": "狗", "casual": "休闲", "clothing": "服装", "clothes": "服装", "apparel": "服饰",
+    "stretch": "弹力", "pants": "裤", "trousers": "裤", "jeans": "牛仔裤", "shorts": "短裤",
+    "skirt": "半身裙", "dress": "连衣裙", "dresses": "连衣裙", "midi": "中长", "mini": "迷你",
+    "maxi": "长款", "summer": "夏季", "winter": "冬季", "spring": "春季", "autumn": "秋季",
+    "fall": "秋季", "shirt": "衬衫", "t-shirt": "T恤", "tshirt": "T恤", "top": "上衣",
+    "jacket": "夹克", "coat": "外套", "hoodie": "卫衣", "sweater": "毛衣", "cardigan": "开衫",
+    "shoes": "鞋", "sneakers": "运动鞋", "boots": "靴子", "sandals": "凉鞋", "slippers": "拖鞋",
+    "bag": "包", "handbag": "手提包", "backpack": "背包", "wallet": "钱包", "watch": "手表",
+    "hat": "帽子", "cap": "帽子", "socks": "袜子", "scarf": "围巾", "belt": "腰带",
+    "phone": "手机", "case": "保护壳", "cover": "保护套", "headphones": "耳机", "earbuds": "耳塞",
+    "wireless": "无线", "bluetooth": "蓝牙", "water": "水", "bottle": "杯", "cup": "杯",
+    "fountain": "饮水机", "home": "家居", "kitchen": "厨房",
+    "storage": "收纳", "box": "盒", "toy": "玩具", "toys": "玩具", "makeup": "美妆",
+    "skincare": "护肤", "beauty": "美容", "sports": "运动", "outdoor": "户外", "travel": "旅行",
+    "gift": "礼品", "for": "", "with": "", "and": "", "the": "", "a": "", "of": "", "in": "",
+}
+
+
+def keyword_zh(keyword: str) -> str:
+    """把广告关键词转成中文展示文本；未收录词保留原词，不编造含义。"""
+    raw = str(keyword or "").strip()
+    if not raw:
+        return ""
+    if raw in ("(未填写)", "未填写", "—"):
+        return "未填写（自动投放关键词为空）"
+    if re.search(r"[一-鿿]", raw):
+        return raw
+    low = re.sub(r"\s+", " ", raw.lower())
+    if low in _KEYWORD_PHRASE_ZH:
+        return _KEYWORD_PHRASE_ZH[low]
+    # 先按完整短语匹配，再逐词翻译；未收录词保留原词，不编造含义
+    parts: list[str] = []
+    translated_any = False
+    tokens = re.split(r"[\s/]+", low)
+    i = 0
+    while i < len(tokens):
+        # 尝试最多 3 词短语
+        matched = False
+        for n in (3, 2):
+            if i + n <= len(tokens):
+                phrase = " ".join(tokens[i:i + n])
+                if phrase in _KEYWORD_PHRASE_ZH:
+                    parts.append(_KEYWORD_PHRASE_ZH[phrase])
+                    translated_any = True
+                    i += n
+                    matched = True
+                    break
+        if matched:
+            continue
+        tok = tokens[i]
+        zh = _KEYWORD_WORD_ZH.get(tok)
+        if zh is None:
+            zh = _KEYWORD_WORD_ZH.get(tok.rstrip("s"))
+        if zh is None:
+            if parts:
+                parts.append(" ")
+            parts.append(tok)
+        elif zh:
+            parts.append(zh)
+            translated_any = True
+        i += 1
+    if not translated_any:
+        return "暂无中文翻译"
+    out = "".join(parts).strip()
+    return out or raw
 
 
 class AdvertisingService:
@@ -91,6 +179,7 @@ class AdvertisingService:
         "joint_card": {"label": "库存与广告联合决策卡", "description": "可售天数、补货 ETA 与备选动作（FR-064）"},
         "mode_decision": {"label": "经营模式决策", "description": "铺货 / 精品 / 品牌差异化决策框架（FR-065）"},
         "experiment": {"label": "单变量实验单", "description": "唯一主改动、停止线、负责人与回退动作（FR-066/067）"},
+        "list_experiments": {"label": "实验单列表", "description": "查看实验单与 L2 审批历史", "params": {"status": "可选，按审批状态筛选"}},
         "brand_split": {"label": "品牌词分离", "description": "品牌词与非品牌词分开解读（FR-068）"},
         "search_term_review": {"label": "搜索词审核", "description": "无适用规则转人工，不自动批量否定（FR-069）"},
         "data_quality": {"label": "数据质量反例", "description": "识别漏数/窗口币种过滤等完整性问题（FR-070）"},
@@ -100,21 +189,22 @@ class AdvertisingService:
     _V12_ACTIONS = {
         "funnel": lambda p: ads_metrics.funnel_metrics(p.get("impressions", 0), p.get("clicks", 0),
                                                        p.get("orders", 0), p.get("spend", 0), p.get("sales", 0)),
-        "weighted_aggregate": lambda p: ads_metrics.weighted_aggregate(p.get("rows") or [], p.get("attribution_window_days"), p.get("currency")),
+        "weighted_aggregate": lambda p: ads_metrics.weighted_aggregate(p.get("rows") or [], p.get("attribution_window_days"),
+                                                                        p.get("currency"), p.get("observed_at")),
         "group_check": lambda p: ads_metrics.group_by_window_currency(p.get("rows") or []),
         "dimension": lambda p: ads_metrics.dimension_read(p.get("rows") or [], str(p.get("dimension") or "keywords"),
                                                           p.get("filters") if isinstance(p.get("filters"), dict) else p),
         "drill_down": lambda p: ads_metrics.drill_down(p.get("rows") or [], p.get("filters") or {}, str(p.get("dimension") or "keywords")),
         "diagnose": lambda p: ads_metrics.diagnose(p.get("metrics") or ads_metrics.funnel_metrics(
             p.get("impressions", 0), p.get("clicks", 0), p.get("orders", 0), p.get("spend", 0), p.get("sales", 0))),
-        "breakeven": lambda p: ads_metrics.breakeven_cap(float(p.get("pre_ad_contribution_rate") or 0),
-                                                        float(p.get("attributed_sales") or 0),
+        "breakeven": lambda p: ads_metrics.breakeven_cap(p.get("pre_ad_contribution_rate"),
+                                                        p.get("attributed_sales"),
                                                         **{k: v for k, v in p.items() if k not in ("pre_ad_contribution_rate", "attributed_sales")}),
-        "joint_card": lambda p: ads_metrics.joint_decision_card(int(p.get("available_days") or 0),
-                                                               int(p.get("replenish_eta_days") or 0), p.get("metrics"),
+        "joint_card": lambda p: ads_metrics.joint_decision_card(p.get("available_days"),
+                                                               p.get("replenish_eta_days"), p.get("metrics"),
                                                                p.get("campaign_id"), p.get("current_stock"), p.get("replenish_eta")),
         "mode_decision": lambda p: ads_metrics.mode_decision(str(p.get("mode") or "精品"), p.get("metrics"),
-                                                              p.get("inventory"), p.get("profit")),
+                                                              p.get("inventory"), p.get("profit"), acos_unit=p.get("acos_unit")),
         "experiment": lambda p: ads_metrics.single_variable_experiment(
             str(p.get("object") or "广告活动"), str(p.get("date_window") or "未来 14 天"),
             str(p.get("main_factor") or "仅上调预算 10%"),
@@ -123,17 +213,21 @@ class AdvertisingService:
             budget_cap=p.get("budget_cap"),
             owner=str(p.get("owner") or "广告运营"), interference_notes=p.get("interference_notes"),
             population=p.get("population"), current_state=p.get("current_state"),
-            observation_limits=p.get("observation_limits")),
+            observation_limits=p.get("observation_limits"),
+            stop_line=str(p.get("stop_line") or "ACOS 超过目标 20% 或可售天数 < 补货交期"),
+            rollback_action=str(p.get("rollback_action") or "恢复原预算与出价，记录实验前后证据")),
         "brand_split": lambda p: ads_metrics.brand_split(p.get("rows") or [], p.get("brand_terms") or [],
                                                           p.get("natural_traffic"), p.get("repurchase"), p.get("search_structure")),
         "search_term_review": lambda p: ads_metrics.search_term_review(str(p.get("term") or ""), p.get("rules")),
         "data_quality": lambda p: {"alerts": ads_metrics.data_quality_check(
-            p.get("rows") or [], p.get("expected_campaigns"), p.get("filtered_totals"))},
+            p.get("rows") or [], p.get("expected_campaigns"), p.get("filtered_totals"),
+            p.get("missing_contract_fields") if isinstance(p.get("missing_contract_fields"), list) else None)},
         "refuse_check": lambda p: ads_metrics.refusal_check(p),
     }
 
-    def __init__(self) -> None:
+    def __init__(self, persist: bool = False) -> None:
         self._experiments: dict[str, dict[str, Any]] = {}
+        self._persist = bool(persist)
 
     def handle(self, action: str, payload: dict[str, Any], session_id: str | None) -> AgentResult:
         if action == "overview":
@@ -146,6 +240,24 @@ class AdvertisingService:
             return self._create_experiment(payload)
         if action == "approve_experiment":
             return self._approve_experiment(payload)
+        if action == "list_experiments":
+            return self._list_experiments(payload)
+        if action == "dimension":
+            return self._dimension_action(payload)
+        if action == "drill_down":
+            return self._drill_down_action(payload)
+        if action == "brand_split":
+            return self._brand_split_action(payload)
+        if action == "joint_card":
+            return self._joint_card_action(payload)
+        if action == "mode_decision":
+            return self._mode_decision_action(payload)
+        if action == "breakeven":
+            return self._breakeven_action(payload)
+        if action == "search_term_review":
+            return self._search_term_review_action(payload)
+        if action == "data_quality":
+            return self._data_quality_action(payload)
         if action in self._V12_ACTIONS:
             data = self._V12_ACTIONS[action](payload)
             return AgentResult(agent=self.id, action=action, summary=f"{action} 计算结果",
@@ -162,13 +274,22 @@ class AdvertisingService:
             budget_cap=payload.get("budget_cap"),
             owner=str(payload.get("owner") or "广告运营"), interference_notes=payload.get("interference_notes"),
             population=payload.get("population"), current_state=payload.get("current_state"),
-            observation_limits=payload.get("observation_limits"))
+            observation_limits=payload.get("observation_limits"),
+            why_change=payload.get("why_change") or payload.get("reason"),
+            stop_line=str(payload.get("stop_line") or "ACOS 超过目标 20% 或可售天数 < 补货交期"),
+            rollback_action=str(payload.get("rollback_action") or "恢复原预算与出价，记录实验前后证据"))
         if exp.get("status") == "BLOCKED":
             raise AgentError("INVALID_PAYLOAD", str(exp.get("reason") or "实验单缺少必要参数"), 400)
         exp_id = "ADS-EXP-" + uuid.uuid4().hex[:8]
+        role = str(payload.get("requested_by_role") or "ads_operator")
         exp.update({"experiment_id": exp_id, "approval_status": "PENDING_APPROVAL",
-                    "requested_by_role": "ads_operator", "approver_identity": None, "approver_label": None, "decision_note": None})
-        self._experiments[exp_id] = dict(exp)
+                    "requested_by_role": role, "approver_identity": None, "approver_label": None, "decision_note": None})
+        if self._persist:
+            exp = ad_store.save_experiment(exp, actor=role)
+        else:
+            exp["history"] = [{"action": "CREATED", "actor": role, "note": exp.get("why_change") or "",
+                               "status": "PENDING_APPROVAL", "created_at": ""}]
+            self._experiments[exp_id] = dict(exp)
         return AgentResult(agent=self.id, action="experiment", summary=f"已生成实验单 {exp_id}（待审批人 L2 审批，平台不自动执行）",
                            data=exp, meta={"engine": "ads-rules", "requires_confirmation": True, "approval_required": True})
 
@@ -178,7 +299,10 @@ class AdvertisingService:
         decision = str(payload.get("decision") or "approve").strip().lower()
         if decision not in ("approve", "reject"):
             raise AgentError("INVALID_PAYLOAD", "decision 仅支持 approve / reject")
-        exp = self._experiments.get(exp_id)
+        if self._persist:
+            exp = ad_store.get_experiment(exp_id)
+        else:
+            exp = self._experiments.get(exp_id)
         if not exp:
             raise AgentError("NOT_FOUND", f"未找到广告实验单：{exp_id}", 404)
         if exp["approval_status"] != "PENDING_APPROVAL":
@@ -187,8 +311,273 @@ class AdvertisingService:
         exp["approver_identity"] = payload.get("approver_identity")
         exp["approver_label"] = payload.get("approver_label")
         exp["decision_note"] = str(payload.get("note") or "")
+        if self._persist:
+            exp = ad_store.update_experiment(exp, action=decision.upper(),
+                                             actor=str(exp.get("approver_label") or exp.get("approver_identity") or "approver"),
+                                             note=exp["decision_note"])
+        else:
+            exp.setdefault("history", []).append({"action": decision.upper(),
+                                                  "actor": str(exp.get("approver_label") or exp.get("approver_identity") or "approver"),
+                                                  "note": exp["decision_note"], "status": exp["approval_status"], "created_at": ""})
+            self._experiments[exp_id] = dict(exp)
         return AgentResult(agent=self.id, action="approve_experiment", summary=f"实验单 {exp_id} 已{('批准' if decision == 'approve' else '驳回')}（审批人：{exp.get('approver_label') or '—'}；平台不自动调参）",
                            data=dict(exp), meta={"engine": "ads-approval", "approver_label": exp.get("approver_label")})
+
+    def _list_experiments(self, payload: dict[str, Any]) -> AgentResult:
+        status = str(payload.get("status") or "").strip() or None
+        limit = _i(payload.get("limit"), 100) or 100
+        if self._persist:
+            exps = ad_store.list_experiments(limit=limit, status=status)
+        else:
+            exps = [dict(x) for x in self._experiments.values()]
+            if status:
+                exps = [x for x in exps if x.get("approval_status") == status]
+            exps.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+            exps = exps[:limit]
+        pending = sum(1 for x in exps if x.get("approval_status") == "PENDING_APPROVAL")
+        return AgentResult(agent=self.id, action="list_experiments",
+                           summary=f"共 {len(exps)} 张实验单，其中待审批 {pending} 张",
+                           data={"experiments": exps, "total": len(exps), "pending": pending}, meta={"engine": "ads-approval"})
+
+    def _dimension_action(self, payload: dict[str, Any]) -> AgentResult:
+        dim = str(payload.get("dimension") or "keywords")
+        rows = payload.get("rows")
+        source = "payload"
+        month = payload.get("month")
+        missing_contract: list[str] = []
+        if not (isinstance(rows, list) and rows):
+            try:
+                month, ctx = self._load_month(month)
+                filters = payload.get("filters") if isinstance(payload.get("filters"), dict) else {
+                    k: payload.get(k) for k in ("business_date", "store_id", "campaign_id", "sku") if payload.get(k)}
+                traffic = ds.load_ad_traffic(month, dimension=dim, filters=filters)
+            except ERPError as exc:
+                raise AgentError("DATA_UNAVAILABLE", f"ERP 广告明细查询失败：{exc.message}", 503) from exc
+            rows = traffic.get("items") or []
+            missing_contract = list(traffic.get("missing_contract_fields") or [])
+            source = "erp"
+        filters = payload.get("filters") if isinstance(payload.get("filters"), dict) else payload
+        data = ads_metrics.dimension_read(rows, dim, filters)
+        data.update({"source": source, "month": month})
+        if missing_contract:
+            data["missing_contract_fields"] = missing_contract
+            data["contract_warning"] = f"ERP 明细缺少契约字段 {missing_contract}，日/店铺/SKU 维度无法完整还原"
+        return AgentResult(agent=self.id, action="dimension", summary=f"维度读取 {dim}：{data.get('count', 0)} 条",
+                           data=data, meta={"engine": "ads-rules", "requires_confirmation": True})
+
+    def _drill_down_action(self, payload: dict[str, Any]) -> AgentResult:
+        dim = str(payload.get("dimension") or "keywords")
+        filters = payload.get("filters") if isinstance(payload.get("filters"), dict) else {}
+        rows = payload.get("rows")
+        source = "payload"
+        month = None
+        missing_contract: list[str] = []
+        if not (isinstance(rows, list) and rows):
+            try:
+                month, ctx = self._load_month(payload.get("month"))
+                traffic = ds.load_ad_traffic(month, dimension=dim)
+            except ERPError as exc:
+                raise AgentError("DATA_UNAVAILABLE", f"ERP 广告明细查询失败：{exc.message}", 503) from exc
+            rows = traffic.get("items") or []
+            missing_contract = list(traffic.get("missing_contract_fields") or [])
+            source = "erp"
+        eff_filters = dict(filters or {})
+        allow_month = source == "erp"
+        if allow_month and "business_date" in missing_contract and eff_filters.get("business_date"):
+            # 真实 ERP 明细无日粒度，按原月份范围保持口径，不伪装为日粒度
+            eff_filters.pop("business_date", None)
+            if month and not eff_filters.get("month"):
+                eff_filters["month"] = month
+            data_contract_date_shift = True
+        else:
+            data_contract_date_shift = False
+        if allow_month and month and not eff_filters.get("business_date") and not eff_filters.get("month") \
+                and not eff_filters.get("date_from"):
+            eff_filters["month"] = month
+        data = ads_metrics.drill_down(rows, eff_filters, dim, allow_month_range=allow_month)
+        data.update({"source": source, "month": month})
+        if data_contract_date_shift:
+            data["requested_business_date"] = str(filters.get("business_date"))
+            data["date_basis_note"] = "ERP 明细缺少 business_date，已按原月份范围保持口径并标注月度粒度"
+        if missing_contract:
+            data["missing_contract_fields"] = missing_contract
+            data["contract_warning"] = f"ERP 明细缺少契约字段 {missing_contract}，无法按原日期/店铺/SKU 完整下钻"
+            if not data.get("count"):
+                data["warning"] = data["contract_warning"]
+        return AgentResult(agent=self.id, action="drill_down", summary=f"下钻 {dim}：{data.get('count', 0)} 条",
+                           data=data, meta={"engine": "ads-rules", "requires_confirmation": True})
+
+    # ------------------------------------------------------------------
+    # 真实数据联动与规则动作
+    # ------------------------------------------------------------------
+    def _inventory_snapshot(self, sku: str) -> dict[str, Any]:
+        inv = ds.load_inventory()
+        rep = ds.load_replenishment()
+        inv_rows = [r for r in inv if str(r.get("sku") or "") == sku]
+        available = sum(_f(r.get("available")) for r in inv_rows)
+        rep_rows = [r for r in rep if str(r.get("sku") or "") == sku]
+        rep_row = max(rep_rows, key=lambda r: str(r.get("created_at") or r.get("updated_at") or "")) if rep_rows else {}
+        daily = _f(rep_row.get("daily_sales"))
+        lead = _i(rep_row.get("lead_days"))
+        out: dict[str, Any] = {"sku": sku, "current_stock": int(round(available)),
+                               "inventory_rows": len(inv_rows), "source": "ERP inventory + replenishment"}
+        if daily > 0:
+            out["available_days"] = int(available / daily)
+            out["daily_sales"] = daily
+        if lead > 0:
+            out["replenish_eta_days"] = lead
+            out["replenish_eta"] = f"{lead} 天"
+        return out
+
+    def _month_metrics(self, payload: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        month, ctx = self._load_month(payload.get("month"))
+        total, campaigns, _ = self._aggregate(ctx["traffic"]["items"])
+        cid = payload.get("campaign_id")
+        if cid not in (None, ""):
+            matched = [c for c in campaigns if str(c.get("campaign_id")) == str(cid)]
+            if not matched:
+                raise AgentError("INVALID_PAYLOAD", f"未找到活动：{cid}")
+            return month, matched[0], total
+        return month, total, total
+
+    def _brand_split_action(self, payload: dict[str, Any]) -> AgentResult:
+        rows = payload.get("rows")
+        source = "payload"
+        month = payload.get("month")
+        try:
+            if not (isinstance(rows, list) and rows):
+                month, ctx = self._load_month(month)
+                rows = ctx["traffic"]["items"]
+                source = "erp"
+            terms = payload.get("brand_terms") or payload.get("brands")
+            terms_source = "payload"
+            if not terms:
+                try:
+                    terms = ds.product_brands()
+                except ERPError:
+                    terms = []
+                terms_source = "erp_products"
+            data = ads_metrics.brand_split(rows, terms, payload.get("natural_traffic"),
+                                           payload.get("repurchase"), payload.get("search_structure"))
+            data.update({"source": source, "month": month, "brand_terms": terms, "brand_terms_source": terms_source})
+        except ERPError as exc:
+            raise AgentError("DATA_UNAVAILABLE", f"ERP 广告/商品数据暂不可用：{exc.message}", 503) from exc
+        return AgentResult(agent=self.id, action="brand_split",
+                           summary=f"品牌词分离：{data.get('status', 'ok')}，品牌词 {len(data.get('brand') or [])} 行 / 非品牌词 {len(data.get('non_brand') or [])} 行",
+                           data=data, meta={"engine": "ads-rules", "requires_confirmation": True})
+
+    def _joint_card_action(self, payload: dict[str, Any]) -> AgentResult:
+        p = dict(payload)
+        sources: list[str] = []
+        try:
+            if p.get("metrics") is None and (p.get("month") or p.get("campaign_id")):
+                month, met, _ = self._month_metrics(p)
+                p["metrics"] = met
+                sources.append(f"广告指标：{month} ERP 明细")
+            if (p.get("available_days") in (None, "") or p.get("replenish_eta_days") in (None, "")) and p.get("sku"):
+                snap = self._inventory_snapshot(str(p["sku"]))
+                for k in ("available_days", "replenish_eta_days", "current_stock", "replenish_eta"):
+                    if p.get(k) in (None, "") and snap.get(k) is not None:
+                        p[k] = snap[k]
+                sources.append("库存/交期：ERP inventory + replenishment")
+        except ERPError as exc:
+            raise AgentError("DATA_UNAVAILABLE", f"ERP 库存/补货数据暂不可用：{exc.message}", 503) from exc
+        data = ads_metrics.joint_decision_card(p.get("available_days"), p.get("replenish_eta_days"),
+                                               p.get("metrics"), p.get("campaign_id"), p.get("current_stock"),
+                                               p.get("replenish_eta"))
+        if sources:
+            data["data_sources"] = sources
+        return AgentResult(agent=self.id, action="joint_card",
+                           summary=f"库存与广告联合决策卡：{data.get('stockout_risk', data.get('status', '—'))}",
+                           data=data, meta={"engine": "ads-rules", "requires_confirmation": True})
+
+    def _mode_decision_action(self, payload: dict[str, Any]) -> AgentResult:
+        p = dict(payload)
+        sources: list[str] = []
+        try:
+            if p.get("metrics") is None and (p.get("month") or p.get("campaign_id")):
+                month, met, _ = self._month_metrics(p)
+                p["metrics"] = met
+                sources.append(f"广告指标：{month} ERP 明细")
+            if p.get("inventory") is None and p.get("sku"):
+                snap = self._inventory_snapshot(str(p["sku"]))
+                p["inventory"] = {k: snap.get(k) for k in ("available_days", "current_stock") if snap.get(k) is not None}
+                sources.append("库存：ERP inventory + replenishment")
+        except ERPError as exc:
+            raise AgentError("DATA_UNAVAILABLE", f"ERP 数据暂不可用：{exc.message}", 503) from exc
+        data = ads_metrics.mode_decision(str(p.get("mode") or "精品"), p.get("metrics"), p.get("inventory"),
+                                         p.get("profit"), acos_unit=p.get("acos_unit"))
+        if sources:
+            data["data_sources"] = sources
+        return AgentResult(agent=self.id, action="mode_decision",
+                           summary=f"经营模式「{p.get('mode') or '精品'}」决策：{data.get('goal', data.get('reason', '—'))}",
+                           data=data, meta={"engine": "ads-rules", "requires_confirmation": True})
+
+    def _breakeven_action(self, payload: dict[str, Any]) -> AgentResult:
+        p = dict(payload)
+        sources: list[str] = []
+        try:
+            if p.get("attributed_sales") in (None, "") and (p.get("month") or p.get("campaign_id")):
+                month, met, _ = self._month_metrics(p)
+                if met.get("sales") is not None:
+                    p["attributed_sales"] = met["sales"]
+                    sources.append(f"归因销售：{month} ERP 明细")
+            if p.get("pre_ad_contribution_rate") in (None, "") and p.get("contribution_rate") not in (None, ""):
+                p["pre_ad_contribution_rate"] = p.get("contribution_rate")
+        except ERPError as exc:
+            raise AgentError("DATA_UNAVAILABLE", f"ERP 广告数据暂不可用：{exc.message}", 503) from exc
+        extra = {k: v for k, v in p.items()
+                 if k not in ("pre_ad_contribution_rate", "attributed_sales", "month", "campaign_id")}
+        data = ads_metrics.breakeven_cap(p.get("pre_ad_contribution_rate"), p.get("attributed_sales"), **extra)
+        if sources:
+            data["data_sources"] = sources
+        return AgentResult(agent=self.id, action="breakeven",
+                           summary=f"广告盈亏线：预算上限 {data.get('budget_cap') if data.get('budget_cap') is not None else '—'}",
+                           data=data, meta={"engine": "ads-rules", "requires_confirmation": True})
+
+    def _search_term_review_action(self, payload: dict[str, Any]) -> AgentResult:
+        term = str(payload.get("term") or "").strip()
+        data = ads_metrics.search_term_review(term, payload.get("rules"))
+        month = str(payload.get("month") or "").strip()
+        if month and term:
+            try:
+                traffic = ds.load_ad_traffic(month, dimension="search-terms")
+                rows = traffic.get("items") or []
+                matched = [r for r in rows if str(r.get("search_term") or "") == term]
+                data["real_data_evidence"] = {
+                    "month": month, "matched_rows": len(matched),
+                    "spend": round(sum(_f(r.get("spend")) for r in matched), 2),
+                    "sales": round(sum(_f(r.get("attributed_sales")) for r in matched), 2),
+                    "data_granularity": "month",
+                }
+            except ERPError as exc:
+                data["real_data_evidence"] = {"month": month, "unavailable": exc.message}
+        return AgentResult(agent=self.id, action="search_term_review",
+                           summary=f"搜索词审核：{data.get('decision', data.get('status', '—'))}",
+                           data=data, meta={"engine": "ads-rules", "requires_confirmation": True})
+
+    def _data_quality_action(self, payload: dict[str, Any]) -> AgentResult:
+        rows = payload.get("rows")
+        month = payload.get("month")
+        source = "payload"
+        missing = payload.get("missing_contract_fields") if isinstance(payload.get("missing_contract_fields"), list) else []
+        if not (isinstance(rows, list) and rows):
+            try:
+                dim = str(payload.get("dimension") or "keywords")
+                dim = dim if dim in ads_metrics.DIMENSIONS else "keywords"
+                traffic = ds.load_ad_traffic(str(month), dimension=dim)
+                rows = traffic.get("items") or []
+                missing = list(traffic.get("missing_contract_fields") or [])
+                source = "erp"
+            except ERPError as exc:
+                raise AgentError("DATA_UNAVAILABLE", f"ERP 广告明细查询失败：{exc.message}", 503) from exc
+        alerts = ads_metrics.data_quality_check(rows or [], payload.get("expected_campaigns"),
+                                                payload.get("filtered_totals"), missing or None)
+        return AgentResult(agent=self.id, action="data_quality",
+                           summary=f"数据质量检查：发现 {len(alerts)} 项告警",
+                           data={"alerts": alerts, "source": source, "month": month,
+                                 "missing_contract_fields": missing},
+                           meta={"engine": "ads-rules", "requires_confirmation": True})
 
     # ------------------------------------------------------------------
     def _report(self) -> dict:
@@ -208,10 +597,27 @@ class AdvertisingService:
                 recent.append(item)
         monthly.sort(key=lambda x: x["period"])
         recent.sort(key=lambda x: x["period"], reverse=True)
-        return {"source_count": rep.get("source_count"), "metrics": metric_map, "monthly": monthly, "recent": recent}
+        monthly_total = round(sum(x["attributed_sales"] for x in monthly), 2)
+        recent_total = round(sum(x["attributed_sales"] for x in recent), 2)
+        last_month = monthly[-1]["period"] if monthly else None
+        # 若 recent 中存在晚于最后一个月度行的期间，最后一个月度可能不完整
+        partial = bool(last_month and any(str(x.get("period") or "") > str(last_month) for x in recent))
+        if partial:
+            monthly[-1] = {**monthly[-1], "is_partial": True,
+                           "note": f"存在晚于 {last_month} 的非月度期间，最后一个月度可能不完整"}
+        all_periods = [str(x.get("period") or "") for x in monthly + recent if x.get("period")]
+        return {"source_count": rep.get("source_count"), "metrics": metric_map, "monthly": monthly, "recent": recent,
+                "monthly_total": monthly_total, "recent_total": recent_total,
+                "monthly_count": len(monthly), "recent_count": len(recent),
+                "last_monthly_period": last_month,
+                "latest_data_period": max(all_periods) if all_periods else None,
+                "partial_last_month": partial}
 
     def _load_month(self, month: str | None) -> tuple[str, dict]:
-        rep = self._report()
+        try:
+            rep = self._report()
+        except ERPError as exc:
+            raise AgentError("DATA_UNAVAILABLE", f"ERP 广告汇总暂不可用：{exc.message}", 503) from exc
         months = [m["period"][:7] for m in rep["monthly"] if m["records"] >= 100]
         months = sorted(set(months), reverse=True)
         if not months:
@@ -259,21 +665,18 @@ class AdvertisingService:
         rows = []
         for (cid, cname), b in camp.items():
             sp, sa = b["spend"], b["sales"]
-            acos = sp / sa if sa > 0 and sp > 0 else None
-            roas = sa / sp if sp > 0 and sa > 0 else None
-            cpc = sp / b["clicks"] if b["clicks"] else None
-            cvr = b["orders"] / b["clicks"] if b["clicks"] else None
-            ctr = b["clicks"] / b["impressions"] if b["impressions"] else None
-            cpa = sp / b["orders"] if b["orders"] else None
-            action = _classify(acos if acos is not None else 1.0, sa, sp)
+            fm = ads_metrics.funnel_metrics(b["impressions"], b["clicks"], b["orders"], sp, sa)
+            acos = round(fm["acos"] / 100, 4) if fm["acos"] is not None else None
+            roas = fm["roas"]
+            cpc = fm["cpc"]
+            cvr = round(fm["cvr"] / 100, 4) if fm["cvr"] is not None else None
+            ctr = round(fm["ctr"] / 100, 4) if fm["ctr"] is not None else None
+            cpa = round(sp / b["orders"], 2) if b["orders"] else None
+            action = _classify(acos, sa, sp)
             rows.append({"campaign_id": cid, "campaign_name": cname, "spend": round(sp, 2), "sales": round(sa, 2),
                          "clicks": b["clicks"], "impressions": b["impressions"], "orders": b["orders"],
-                         "ctr": round(ctr, 4) if ctr is not None else None,
-                         "cpc": round(cpc, 3) if cpc is not None else None,
-                         "cvr": round(cvr, 4) if cvr is not None else None,
-                         "cpa": round(cpa, 2) if cpa is not None else None,
-                         "acos": round(acos, 4) if acos is not None else None,
-                         "roas": round(roas, 3) if roas is not None else None,
+                         "ctr": ctr, "cpc": cpc, "cvr": cvr, "cpa": cpa, "acos": acos, "roas": roas,
+                         "acos_unit": "ratio", "null_flags": fm["null_flags"],
                          "currency": row_cur, "attribution_window_days": row_win,
                          "keywords": sorted(b["keywords"]), "action_key": action, "action_label": ACTION_META[action]["label"],
                          "action_tone": ACTION_META[action]["tone"], "suggestion": STRATEGY_TEXT[action],
@@ -282,16 +685,17 @@ class AdvertisingService:
         kw_rows = []
         for name, b in kw.items():
             sp, sa = b["spend"], b["sales"]
-            acos = sp / sa if sa > 0 and sp > 0 else None
-            roas = sa / sp if sp > 0 and sa > 0 else None
-            action = _classify(acos if acos is not None else 1.0, sa, sp)
-            kw_rows.append({"keyword": name or "(未填写)", "spend": round(sp, 2), "sales": round(sa, 2), "clicks": b["clicks"],
+            fm = ads_metrics.funnel_metrics(b["impressions"], b["clicks"], b["orders"], sp, sa)
+            acos = round(fm["acos"] / 100, 4) if fm["acos"] is not None else None
+            roas = fm["roas"]
+            action = _classify(acos, sa, sp)
+            kw_rows.append({"keyword": name or "(未填写)", "keyword_zh": keyword_zh(name or "(未填写)"),
+                            "spend": round(sp, 2), "sales": round(sa, 2), "clicks": b["clicks"],
                             "impressions": b["impressions"], "orders": b["orders"], "rows": b["rows"], "campaigns": len(b["campaigns"]),
-                            "ctr": round(b["clicks"] / b["impressions"], 4) if b["impressions"] else None,
-                            "cpc": round(sp / b["clicks"], 3) if b["clicks"] else None,
-                            "cvr": round(b["orders"] / b["clicks"], 4) if b["clicks"] else None,
-                            "acos": round(acos, 4) if acos is not None else None,
-                            "roas": round(roas, 3) if roas is not None else None,
+                            "ctr": round(fm["ctr"] / 100, 4) if fm["ctr"] is not None else None,
+                            "cpc": fm["cpc"],
+                            "cvr": round(fm["cvr"] / 100, 4) if fm["cvr"] is not None else None,
+                            "acos": acos, "roas": roas, "acos_unit": "ratio", "null_flags": fm["null_flags"],
                             "currency": row_cur, "attribution_window_days": row_win,
                             "spend_share": 0.0, "action_key": action, "action_label": ACTION_META[action]["label"]})
         total_spend = sum(x["spend"] for x in kw_rows) or 1.0
@@ -305,12 +709,15 @@ class AdvertisingService:
             "rows": sum(x["rows"] for x in kw_rows), "currency": row_cur, "attribution_window_days": row_win,
         }
         ts, tsa, tcl, tim, tod = total["spend"], total["sales"], total["clicks"], total["impressions"], total["orders"]
-        total["acos"] = round(ts / tsa, 4) if tsa > 0 and ts > 0 else None
-        total["roas"] = round(tsa / ts, 3) if ts > 0 and tsa > 0 else None
-        total["ctr"] = round(tcl / tim, 4) if tim else None
-        total["cpc"] = round(ts / tcl, 3) if tcl else None
-        total["cvr"] = round(tod / tcl, 4) if tcl else None
+        tfm = ads_metrics.funnel_metrics(tim, tcl, tod, ts, tsa)
+        total["acos"] = round(tfm["acos"] / 100, 4) if tfm["acos"] is not None else None
+        total["roas"] = tfm["roas"]
+        total["ctr"] = round(tfm["ctr"] / 100, 4) if tfm["ctr"] is not None else None
+        total["cpc"] = tfm["cpc"]
+        total["cvr"] = round(tfm["cvr"] / 100, 4) if tfm["cvr"] is not None else None
         total["cpa"] = round(ts / tod, 2) if tod else None
+        total["acos_unit"] = "ratio"
+        total["null_flags"] = tfm["null_flags"]
         return total, rows, kw_rows
 
     @staticmethod
@@ -341,7 +748,8 @@ class AdvertisingService:
         action_counts = collections.Counter(x["action_key"] for x in campaigns)
         insights = []
         if uniform:
-            insights.append(f"当前月份 {len(campaigns)} 个广告活动的 ACOS 全部约为 {acos_vals[0] * 100:.1f}%、ROAS 均约 {(total['roas'] if total['roas'] is not None else 0):.2f}，效率高度一致：策略动作全部落在「{ACTION_META['keep']['label']}」，预算分配按规模等比例缩放。建议结合真实业务目标（毛利率/目标 ACOS）设定差异化阈值后再做加减预算决策。")
+            dominant_action = action_counts.most_common(1)[0][0] if action_counts else "keep"
+            insights.append(f"当前月份 {len(campaigns)} 个广告活动的 ACOS 全部约为 {acos_vals[0] * 100:.1f}%、ROAS 均约 {(total['roas'] if total['roas'] is not None else 0):.2f}，效率高度一致：策略动作全部落在「{ACTION_META[dominant_action]['label']}」，预算分配按规模等比例缩放。建议结合真实业务目标（毛利率/目标 ACOS）设定差异化阈值后再做加减预算决策。")
         else:
             lo = sorted(acos_vals)[0]
             hi = sorted(acos_vals)[-1]
@@ -352,16 +760,36 @@ class AdvertisingService:
         top_c = campaigns[0] if campaigns else None
         if top_c:
             insights.append(f"花费最高的活动为「{top_c['campaign_name']}」，花费 ${top_c['spend']:,.2f}、归因销售 ${top_c['sales']:,.2f}。")
+        today_iso = config.today().isoformat()
+        try:
+            y, m = int(month[:4]), int(month[5:7])
+            window_mature = (y, m) < (int(today_iso[:4]), int(today_iso[5:7]))
+        except (TypeError, ValueError):
+            window_mature = False
+        missing_contract = list(traffic.get("missing_contract_fields") or [])
+        quality_alerts = ads_metrics.data_quality_check(items, missing_contract_fields=missing_contract)
         out = {
             "month": month, "available_months": ctx["available_months"],
-            "month_summary": total, "insights": insights,
+            "month_summary": total, "acos_unit": "ratio", "insights": insights,
+            "diagnosis": ads_metrics.diagnose(total),
+            "data_quality": quality_alerts,
+            "observation": {"observed_at": today_iso, "attribution_window_days": total.get("attribution_window_days"),
+                            "window_mature": window_mature,
+                            "maturity_note": "归因窗口已跨月，仍建议结合观察截点与退款/延迟归因复核" if window_mature
+                                             else "归因窗口尚未成熟，仅作方向参考，不急于下结论"},
             # 前端「活动表现」按花费降序分页浏览全部活动；不再截断前 30 条
             "keywords": keywords, "campaigns": campaigns, "campaign_total": len(campaigns),
             "action_counts": {k: action_counts.get(k, 0) for k in ACTION_META},
             "report": {"metrics": metrics, "source_count": rep["source_count"], "monthly": rep["monthly"],
-                       "recent": rep["recent"][:6]},
+                       "recent": rep["recent"][:6],
+                       "monthly_total": rep.get("monthly_total"), "recent_total": rep.get("recent_total"),
+                       "monthly_count": rep.get("monthly_count"), "recent_count": rep.get("recent_count"),
+                       "last_monthly_period": rep.get("last_monthly_period"),
+                       "latest_data_period": rep.get("latest_data_period"),
+                       "partial_last_month": rep.get("partial_last_month", False)},
             "data_scope": {"month_rows": len(items), "month_total_rows": traffic.get("total"), "complete": traffic.get("complete", True),
-                           "date_from": traffic.get("date_from"), "date_to": traffic.get("date_to")},
+                           "date_from": traffic.get("date_from"), "date_to": traffic.get("date_to"),
+                           "missing_contract_fields": missing_contract},
         }
         text = (f"全量广告（ad-report）：花费 {metrics.get('广告花费', {}).get('value', '—')}、归因销售 {metrics.get('广告销售额', {}).get('value', '—')}、"
                 f"ACOS {metrics.get('整体 ACOS', {}).get('value', '—')}、ROAS {metrics.get('ROAS', {}).get('value', '—')}。"
@@ -373,6 +801,8 @@ class AdvertisingService:
             evidence=[{"source": "ERP 广告汇总", "ref": "/api/v1/ad-report", "detail": f"source_count={rep['source_count']}，按期间/店铺汇总"} ,
                       {"source": "ERP 广告明细", "ref": "/api/v1/ad-traffic", "detail": f"{month} 共 {len(items)} 条关键词×活动记录"}],
             warnings=(["广告明细各活动 ACOS/ROAS 高度一致，预算与策略建议仅作测算参考，不构成效果保证"] if uniform else []) +
+                     (["数据质量告警：" + "；".join(a.get("message", "") for a in quality_alerts[:3])]
+                      if any(a.get("code") != "coverage_check" for a in quality_alerts) else []) +
                      ["所有预算与出价建议均不会自动同步到广告平台"],
             meta={"engine": "erp-data", "requires_confirmation": True, "cache": ds.cache_info()},
         )

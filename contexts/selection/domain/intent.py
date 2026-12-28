@@ -14,6 +14,7 @@ import re
 from typing import Any
 
 from contexts.selection.domain import query_parser
+from shared.infrastructure import config
 
 INTENTS = (
     "full_pipeline", "market_overview", "trend", "competitor", "profit", "keyword",
@@ -28,7 +29,7 @@ INTENT_LABELS = {
 # 单工具意图关键词（按优先级从高到低匹配）
 _INTENT_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("profit", ("利润", "净利", "利润率", "fba 费用", "佣金", "测算一下卖", "cost", "profit")),
-    ("supplier", ("供应商", "1688", "寻源", "货源", "报价", "moq", "supplier")),
+    ("supplier", ("供应商", "1688", "寻源", "货源", "报价", "supplier")),
     ("review", ("评论", "差评", "好评", "痛点", "情感", "review")),
     ("keyword", ("关键词", "搜索词", "长尾词", "cpc", "keyword")),
     ("trend", ("趋势", "季节性", "热度", "峰值", "trend", "google trends")),
@@ -50,6 +51,12 @@ _FULL_PIPELINE_MARKERS = (
     "市场机会", "能不能做", "有没有机会", "帮我分析", "帮我看看", "分析一下", "选品",
     "full research", "full pipeline", "complete research", "9-step", "nine-step", "research ",
 )
+# 强完整调研标记优先于单工具关键词（避免请求里带 MOQ/售价等参数被误判成 supplier/profit 单工具）
+_STRONG_FULL_MARKERS = (
+    "完整调研", "九步", "全流程", "全流程调研", "选品调研", "调研一下", "帮我调研", "调研",
+    "市场机会", "能不能做", "有没有机会", "帮我分析", "帮我看看", "分析一下",
+    "full research", "full pipeline", "complete research", "9-step", "nine-step", "research ",
+)
 _QNA_MARKERS = ("你好", "您好", "在吗", "什么是", "是什么", "怎么理解", "解释一下", "区别", "含义", "help", "规则是什么", "如何使用")
 
 
@@ -62,8 +69,11 @@ def classify_intent(text: str, marketplace: str | None = None, products: dict[st
     extra = {k: v for k, v in p.items() if k not in ("keyword", "marketplace")}
 
     intent = "qna"
-    # 英文完整调研请求优先识别（避免 market 等词先行命中单工具规则）
-    if any(k in low for k in ("full research", "complete research", "full pipeline", "nine-step", "9-step")) or low.strip().startswith("research "):
+    # 完整调研请求优先（例如「帮我调研…售价…MOQ…」/「调研 wireless headphones…」），避免先命中单工具或把 MOQ 判成 supplier
+    full_priority = (any(k in low for k in _STRONG_FULL_MARKERS)
+                     or low.strip().startswith("research ")
+                     or low.startswith("调研"))
+    if full_priority:
         intent = "full_pipeline"
     # 明确单工具意图优先（例如「计算一下卖 $29.99 的利润」）
     if intent != "full_pipeline":
@@ -104,7 +114,7 @@ def classify_intent(text: str, marketplace: str | None = None, products: dict[st
         "intent": intent,
         "label": INTENT_LABELS[intent],
         "keyword": keyword,
-        "marketplace": p.get("marketplace") or (marketplace or "US").upper(),
+        "marketplace": p.get("marketplace") or (marketplace or config.RESEARCH.get("default_marketplace", "US")).upper(),
         "additional_params": extra,
         "keyword_fallback": fallback,
         "parse_notes": parsed["notes"],

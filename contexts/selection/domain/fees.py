@@ -26,8 +26,10 @@ def _size_tier(weight: float, dims: tuple[float, float, float], ft: dict) -> str
 def estimate_profit(price_usd: float, cost_cny: float, fx_rate: float, weight_kg: float | None = None,
                     extra_freight_cny: float = 0.0, category: str = "default",
                     dimensions_cm: tuple[float, float, float] | None = None,
-                    import_duty_rate: float | None = None) -> dict[str, Any]:
-    ft = config.RESEARCH["fee_table"]
+                    import_duty_rate: float | None = None, marketplace: str = "US") -> dict[str, Any]:
+    mp_key = str(marketplace or "US").upper()
+    tables = config.RESEARCH.get("fee_tables") or {"US": config.RESEARCH["fee_table"]}
+    ft = tables.get(mp_key) or config.RESEARCH["fee_table"]
     weight = float(weight_kg if weight_kg is not None else config.RESEARCH["profit_weight_kg"])
     dims = tuple(float(x) for x in (dimensions_cm or (config.RESEARCH["profit_length_cm"],
                                                       config.RESEARCH["profit_width_cm"],
@@ -74,7 +76,7 @@ def estimate_profit(price_usd: float, cost_cny: float, fx_rate: float, weight_kg
     gross_margin = round(gross_profit / price, 4) if price > 0 else 0.0
     target = float(config.RESEARCH["profit_target_margin"])
     return {
-        "price_usd": price, "cost_cny": cost_cny, "fx_rate": fx_rate, "weight_kg": weight,
+        "price_usd": price, "cost_cny": cost_cny, "fx_rate": fx_rate, "weight_kg": weight, "marketplace": mp_key,
         "size_tier": tier, "dimensions_cm": list(dims), "import_duty_rate": duty_rate,
         "lines": lines, "total_cost_usd": total_usd, "total_cost_cny": round(total_usd * fx_rate, 2),
         "net_profit_usd": net_profit, "net_margin": net_margin, "gross_profit_usd": gross_profit, "gross_margin": gross_margin,
@@ -82,8 +84,8 @@ def estimate_profit(price_usd: float, cost_cny: float, fx_rate: float, weight_kg
         "conditions": {
             "售价": f"${price:.2f}", "采购成本": f"¥{cost_cny:.2f}（≈${cost_usd:.2f}）", "汇率 USD→CNY": fx_rate,
             "重量": f"{weight}kg", "尺寸(cm)": "×".join(str(x) for x in dims), "FBA 尺寸档": tier, "类目": category,
-            "头程运费": f"¥{float(extra_freight_cny):.2f}", "关税率": f"{duty_rate * 100:.2f}%",
-            "费率口径": "亚马逊美国站参考费率：" + f"佣金 {ft['referral_rate'] * 100:.0f}%（最低 ${ft['referral_min']:.2f}）、FBA {tier}、仓储 ${ft['storage_per_unit']:.2f}/件、退货率 {ft['return_rate'] * 100:.0f}%",
+            "头程运费": f"¥{float(extra_freight_cny):.2f}", "关税率": f"{duty_rate * 100:.2f}%", "站点": mp_key,
+            "费率口径": f"亚马逊 {mp_key} 站参考费率：" + f"佣金 {ft['referral_rate'] * 100:.0f}%（最低 ${ft['referral_min']:.2f}）、FBA {tier}、仓储 ${ft['storage_per_unit']:.2f}/件、退货率 {ft['return_rate'] * 100:.0f}%",
         },
         "assumptions_note": "费用为估算模型，未含广告、长期仓储、促销折扣与平台政策差异；关税率未设置时按 0 估算，正式决策前请以实际报价与平台费用为准。",
     }

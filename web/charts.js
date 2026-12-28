@@ -1,4 +1,4 @@
-/* 轻量 SVG 图表库：折线/面积图、预测区间图、环形图、迷你趋势线。无外部依赖。 */
+/* 轻量 SVG 图表库：折线/面积图、环形图、迷你趋势线。无外部依赖。 */
 (function () {
   const PALETTE = ['#3b5bfd', '#ff6a3d', '#0f9f6e', '#8b5cf6', '#f59e0b', '#0ea5e9', '#e0403b', '#64748b'];
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -92,78 +92,6 @@
     return `<div class="chart">${legend}${svg}</div>`;
   }
 
-  /**
-   * 预测图：历史实际（实线）+ 预测（虚线）+ 80% 置信区间（色带）
-   */
-  function forecastChart(history, forecast, opts) {
-    opts = opts || {};
-    const W = 760, H = opts.height || 310;
-    const m = { l: 48, r: 20, t: 30, b: 30 };
-    const pw = W - m.l - m.r, ph = H - m.t - m.b;
-    const hist = history || [], fc = forecast || [];
-    const dates = hist.map((h) => h.date).concat(fc.map((f) => f.date));
-    const n = dates.length;
-    const allVals = hist.map((h) => h.qty).concat(fc.map((f) => f.upper));
-    const yMax = niceMax(Math.max(...allVals, 1) * 1.08);
-    const x = (i) => m.l + (n <= 1 ? 0 : (pw * i) / (n - 1));
-    const y = (v) => m.t + ph - (Math.max(0, v) / yMax) * ph;
-    const hi = hist.length;
-    let svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" role="img">`;
-    svg += `<defs><linearGradient id="fcBand" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3b5bfd" stop-opacity="0.18"/><stop offset="100%" stop-color="#3b5bfd" stop-opacity="0.05"/></linearGradient></defs>`;
-    for (let k = 0; k <= 4; k++) {
-      const v = (yMax / 4) * k, yy = y(v);
-      svg += `<line x1="${m.l}" y1="${yy.toFixed(1)}" x2="${W - m.r}" y2="${yy.toFixed(1)}" stroke="#e8edf5" ${k === 0 ? '' : 'stroke-dasharray="3 5"'}/>`;
-      svg += `<text x="${m.l - 8}" y="${(yy + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#8a97ab">${Math.round(v * 100) / 100}</text>`;
-    }
-    const step = Math.max(1, Math.ceil(n / 7));
-    for (let i = 0; i < n; i += step) {
-      svg += `<text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="11" fill="#8a97ab">${dates[i].slice(5)}</text>`;
-    }
-    // 置信区间
-    if (fc.length && hi > 0) {
-      const startI = hi - 1;
-      const up = [[x(startI), y(hist[hi - 1].qty)]].concat(fc.map((f, k) => [x(hi + k), y(f.upper)]));
-      const lo = [[x(startI), y(hist[hi - 1].qty)]].concat(fc.map((f, k) => [x(hi + k), y(f.lower)]));
-      const bandD = smoothPath(up) + ' L' + lo.slice().reverse().map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' L') + ' Z';
-      svg += `<path d="${bandD}" fill="url(#fcBand)"/>`;
-      // 预测区背景
-      svg += `<rect x="${x(startI).toFixed(1)}" y="${m.t}" width="${(x(n - 1) - x(startI)).toFixed(1)}" height="${ph}" fill="#3b5bfd" opacity="0.025"/>`;
-    }
-    // 今天分界线
-    if (hi > 0 && fc.length) {
-      const tx = (x(hi - 1) + x(hi)) / 2;
-      svg += `<line x1="${tx.toFixed(1)}" y1="${m.t - 6}" x2="${tx.toFixed(1)}" y2="${m.t + ph}" stroke="#ff6a3d" stroke-width="1.2" stroke-dasharray="4 4"/>`;
-      svg += `<rect x="${(tx - 20).toFixed(1)}" y="${m.t - 20}" width="40" height="17" rx="8" fill="#fff1ec" stroke="#ffd6c6"/><text x="${tx.toFixed(1)}" y="${m.t - 8}" text-anchor="middle" font-size="10.5" fill="#d9532a" font-weight="600">今天</text>`;
-    }
-    // 历史线
-    const hPts = hist.map((h, i) => [x(i), y(h.qty), h.qty, dates[i]]);
-    if (hPts.length) {
-      const hd = smoothPath(hPts);
-      const base = y(0);
-      svg += `<path d="${hd} L${hPts[hPts.length - 1][0].toFixed(1)},${base.toFixed(1)} L${hPts[0][0].toFixed(1)},${base.toFixed(1)} Z" fill="#0e1a2b" opacity="0.045"/>`;
-      svg += `<path d="${hd}" fill="none" stroke="#0e1a2b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`;
-    }
-    // 预测线：从历史最后一点接出
-    if (fc.length) {
-      const fPts = [];
-      if (hPts.length) fPts.push([x(hi - 1), y(hist[hi - 1].qty)]);
-      fc.forEach((f, k) => fPts.push([x(hi + k), y(f.yhat)]));
-      const fd = smoothPath(fPts);
-      svg += `<path d="${fd}" fill="none" stroke="#3b5bfd" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="7 5"/>`;
-      fc.forEach((f, k) => {
-        const px = x(hi + k), py = y(f.yhat);
-        svg += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="${k === 0 ? 3.5 : 2.8}" fill="#3b5bfd" stroke="#fff" stroke-width="1.5"><title>${f.date} 预测 ${f.yhat} 件（区间 ${f.lower} ~ ${f.upper}）</title></circle>`;
-      });
-      // 末端标签
-      const lastF = fc[fc.length - 1];
-      const lx = x(n - 1), ly = y(lastF.yhat);
-      svg += `<g transform="translate(${Math.min(lx - 8, W - 70)},${Math.max(ly - 26, m.t + 2)})"><rect width="58" height="20" rx="6" fill="#3b5bfd"/><text x="29" y="14" text-anchor="middle" font-size="11" fill="#fff" font-weight="600">${lastF.yhat} 件</text></g>`;
-    }
-    svg += '</svg>';
-    const legend = '<div class="chart-legend"><span><i style="background:#0e1a2b"></i>历史销量</span><span><i class="dash" style="border-color:#3b5bfd"></i>模型预测</span><span><i style="background:rgba(59,91,253,.18)"></i>80% 置信区间</span></div>';
-    return `<div class="chart">${legend}${svg}</div>`;
-  }
-
   /** 环形图：items [{label, value, color}] */
   function donut(items, opts) {
     opts = opts || {};
@@ -193,5 +121,5 @@
     return `<svg class="spark" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><path d="${smoothPath(pts)}" fill="none" stroke="${color || '#3b5bfd'}" stroke-width="2" stroke-linecap="round"/></svg>`;
   }
 
-  window.Charts = { PALETTE, lineChart, forecastChart, donut, sparkline, niceMax, esc };
+  window.Charts = { PALETTE, lineChart, donut, sparkline, niceMax, esc };
 })();
