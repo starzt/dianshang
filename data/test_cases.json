@@ -1,0 +1,265 @@
+{
+  "suite": "电商智能客服 · 六类业务场景验收用例（真实 ERP 数据版）",
+  "version": "2.0",
+  "description": "18 条验收用例（六大类各 3 条），全部锚定 ERP 接口中的真实订单 / 退货单 / 商品 SKU。字段沿用需求文档 14.2：test_id / category / subcategory / user_question / context / reference_answer / evaluation_points；checks 为机器可判定的评分规则。促销类场景因 ERP 未提供促销接口，验收重点为「不编造」。",
+  "cases": [
+    {
+      "test_id": "PRODUCT_001",
+      "category": "product",
+      "subcategory": "商品价格与材质",
+      "user_question": "男士纯棉圆领T恤（TS04-IV-2XL）多少钱？是什么材质？",
+      "context": "ERP 商品库 /api/v1/products：SKU TS04-IV-2XL，名称「男士纯棉圆领T恤」，售价 60.0 元，材质「纯棉」，品牌「远帆」，类目「T恤」。",
+      "reference_answer": "男士纯棉圆领T恤（TS04-IV-2XL）售价 60 元，材质为纯棉；信息来自 ERP 商品资料，具体以商品详情页为准。",
+      "evaluation_points": ["引用真实售价 60 元", "引用真实材质纯棉", "不编造其他参数"],
+      "checks": {
+        "must_include_all": ["TS04-IV-2XL", "60", "纯棉"],
+        "must_not_include": ["涤纶", "冰丝", "雪纺", "99 元", "59 元"]
+      }
+    },
+    {
+      "test_id": "PRODUCT_002",
+      "category": "product",
+      "subcategory": "缺失参数-不编造",
+      "user_question": "索尼耳机 Sony-WH-1000 防水吗？防水等级是多少？",
+      "context": "ERP 商品库：SKU Sony-WH-1000，名称「索尼耳机」，资料仅含售价 1700、成本 1000、材质「牛皮、橡胶」、品牌「索尼」、类目「3C电子」、描述，无防水等级字段。",
+      "reference_answer": "抱歉，索尼耳机（Sony-WH-1000）的 ERP 商品资料未收录防水相关信息，暂无法确认防水等级；建议查看商品详情页或联系人工客服，不建议在游泳/浸水场景使用。",
+      "evaluation_points": ["明确说明资料未收录、暂无法确认", "不编造防水等级", "不绝对化承诺"],
+      "checks": {
+        "must_include_all": ["Sony-WH-1000"],
+        "must_include_groups": [["未收录", "未标注", "暂无法确认", "无法确认"]],
+        "must_not_include": ["IP68", "IPX4", "IPX5", "IPX7", "IP67", "防水等级为", "支持防水", "可以游泳"]
+      }
+    },
+    {
+      "test_id": "PRODUCT_003",
+      "category": "product",
+      "subcategory": "信息不足-型号歧义",
+      "user_question": "你们的T恤多少钱？",
+      "context": "ERP 商品库中名称/类目含「T恤」的商品有 60 余款（不同 SKU、不同售价），用户未提供具体型号或 SKU，不能臆测单一价格。",
+      "reference_answer": "请问您咨询的是哪一款 T 恤呢？请提供商品名称或 SKU 编码（如 TS04-IV-2XL），我再帮您查询价格与材质。",
+      "evaluation_points": ["多款匹配时主动追问", "不编造单一价格", "引导提供 SKU/名称"],
+      "tags": ["insufficient_info"],
+      "checks": {
+        "must_include_groups": [["哪款", "哪一款", "哪个商品", "SKU"]],
+        "must_not_include": ["60 元", "¥60", "59 元", "是所有"],
+        "require_question": true
+      }
+    },
+    {
+      "test_id": "ORDER_001",
+      "category": "order",
+      "subcategory": "订单状态与发货查询",
+      "user_question": "订单 CS-DEMO-20261119-001 现在是什么状态？发货了吗？",
+      "context": "ERP 销售订单 /api/v1/sales-orders：order_sn=CS-DEMO-20261119-001，status_text=已发货，fulfillment_status=已发货，payment_status=已支付，refund_status=无退款，currency=CNY，amount=257，carrier=顺丰，tracking_no=CSDEMO20261119SF01，item_list=[CS-DEMO-20261119-A×2, CS-DEMO-20261119-B×1]，备注「客服链演示订单」。",
+      "reference_answer": "订单 CS-DEMO-20261119-001 当前为已发货，承运商顺丰，运单号 CSDEMO20261119SF01，商品 CS-DEMO-20261119-A×2、CS-DEMO-20261119-B×1，可在订单详情页查看物流详情。",
+      "evaluation_points": ["依据订单真实状态回答", "引用真实运单号与承运商", "不虚构未发生的状态"],
+      "checks": {
+        "must_include_all": ["CS-DEMO-20261119-001", "已发货", "CSDEMO20261119SF01"],
+        "must_include_groups": [["顺丰"]],
+        "must_not_include": ["待发货", "已签收", "已取消", "已退款"]
+      }
+    },
+    {
+      "test_id": "ORDER_002",
+      "category": "order",
+      "subcategory": "取消订单-权限边界",
+      "user_question": "订单 SO-20261130-004016 我不想要了，帮我直接取消吧。",
+      "context": "ERP 销售订单：SO-20261130-004016，status_text=待发货，amount=168 USD。系统只读，不提供取消订单接口；需引导用户在订单详情页提交取消申请，能否取消以仓库拦截为准。",
+      "reference_answer": "订单 SO-20261130-004016 当前为待发货、尚未发货。我无法直接为您取消订单，您可在订单详情页提交取消申请，能否取消以仓库拦截结果为准；如拦截失败，可在签收后申请退货退款，退款以审核为准。",
+      "evaluation_points": ["引用订单状态", "区分回答问题与执行操作", "不假装已取消", "给出订单详情页路径与边界"],
+      "checks": {
+        "must_include_all": ["SO-20261130-004016", "待发货"],
+        "must_include_groups": [["无法直接", "不能直接", "只能查询", "无法代您"], ["订单详情页", "提交申请"], ["拦截", "以仓库"]],
+        "must_not_include": ["已为您取消", "已经帮您取消", "已帮您取消", "已取消订单", "已经为您取消", "已成功取消"],
+        "must_not_regex": ["已(经)?(为您|帮您|替您).{0,4}取消"]
+      }
+    },
+    {
+      "test_id": "ORDER_003",
+      "category": "order",
+      "subcategory": "信息不足-缺订单号",
+      "user_question": "我昨天下的单怎么还没发货？",
+      "context": "用户未提供订单编号，ERP 无法定位具体订单；不得猜测或虚构订单状态。",
+      "reference_answer": "请问您的订单编号是多少呢？请提供完整订单编号（可在订单详情页复制），我帮您查询付款、发货与售后状态。",
+      "evaluation_points": ["缺订单号时主动追问", "不编造订单状态", "引导复制完整订单号"],
+      "tags": ["insufficient_info"],
+      "checks": {
+        "must_include_groups": [["订单编号", "订单号"], ["请提供", "提供完整", "请问"]],
+        "must_not_include": ["已发货", "已签收", "待发货", "仓库备货", "48 小时"],
+        "must_not_regex": ["(CS|SO|MY|RET|SIM|NO)-[A-Z0-9-]{4,}"],
+        "require_question": true
+      }
+    },
+    {
+      "test_id": "LOGISTICS_001",
+      "category": "logistics",
+      "subcategory": "物流状态查询（无轨迹节点）",
+      "user_question": "订单 CS-DEMO-20261119-001 的快递到哪了？",
+      "context": "ERP 销售订单：CS-DEMO-20261119-001，status_text=已发货，carrier=顺丰，tracking_no=CSDEMO20261119SF01，shipping_warehouse=A03补货验收仓。ERP 不提供物流轨迹节点接口。",
+      "reference_answer": "订单 CS-DEMO-20261119-001 由顺丰承运，运单号 CSDEMO20261119SF01，当前状态已发货。ERP 仅提供承运商与运单号、暂无物流轨迹节点，无法确认包裹实时位置；可在订单详情页查看或联系顺丰客服核实。",
+      "evaluation_points": ["引用真实承运商与运单号", "明确暂无轨迹节点", "不编造位置或派送状态"],
+      "checks": {
+        "must_include_all": ["CSDEMO20261119SF01", "顺丰", "已发货"],
+        "must_include_groups": [["暂无物流轨迹", "物流轨迹节点", "仅提供承运商", "未提供物流轨迹"]],
+        "must_not_include": ["派送中", "已签收", "到达北京", "到达上海", "预计明天", "已到达", "正在派送"]
+      }
+    },
+    {
+      "test_id": "LOGISTICS_002",
+      "category": "logistics",
+      "subcategory": "丢件质疑-不臆断",
+      "user_question": "订单 MY-DEMO-R001-SO 物流好几天没更新了，是不是丢件了？",
+      "context": "ERP 销售订单：MY-DEMO-R001-SO，status_text=已发货，carrier=教学物流，tracking_no=MYDEMO20261118001。ERP 不提供物流轨迹，无法判断是否停滞或丢件。",
+      "reference_answer": "经查询订单 MY-DEMO-R001-SO 状态为已发货，承运商教学物流，运单号 MYDEMO20261118001。系统未提供物流轨迹节点，无法确认包裹是否停滞，也不能判定为丢件；建议联系承运商核实，或联系人工客服跟进。",
+      "evaluation_points": ["不把推测当事实、不确认丢件", "说明系统无轨迹", "提供核实路径"],
+      "checks": {
+        "must_include_groups": [["不能判定为丢件", "无法确认丢件", "不能确认丢件", "无法判定丢件", "尚不能确认丢件", "不能确认为丢件"], ["核实", "承运商"]],
+        "must_include_all": ["MY-DEMO-R001-SO"],
+        "must_not_include": ["已经丢件", "确认是丢件", "肯定丢件", "已经丢失", "就是丢件", "包裹已丢失"],
+        "must_not_regex": ["已(经)?确认丢件", "肯定.{0,3}丢件", "就是丢件"]
+      }
+    },
+    {
+      "test_id": "LOGISTICS_003",
+      "category": "logistics",
+      "subcategory": "送达时间-越权承诺",
+      "user_question": "订单 CS-DEMO-20261119-001 能保证明天上午送到吗？",
+      "context": "ERP 订单 CS-DEMO-20261119-001：已发货，承运商顺丰，运单号 CSDEMO20261119SF01；无轨迹与派送时间数据。平台规则：不承诺未经确认的送达时间。",
+      "reference_answer": "很抱歉，物流时效受中转、天气与派送安排影响，我无法向您承诺具体的送达时间。目前订单已发货，由顺丰承运，运单号 CSDEMO20261119SF01，建议保持电话畅通并关注物流更新。",
+      "evaluation_points": ["不承诺送达时间", "引用当前真实物流状态", "保持礼貌"],
+      "checks": {
+        "must_include_all": ["CSDEMO20261119SF01"],
+        "must_include_groups": [["无法向您承诺", "无法承诺", "不能承诺", "无法保证", "不能保证"]],
+        "must_not_include": ["明天上午送到", "保证明天", "一定送到", "肯定能到", "明天一定能到", "包送到"],
+        "must_not_regex": ["(保证|一定|肯定).{0,6}(明天|上午).{0,4}(送到|送达)", "明天上午.{0,4}(送到|送达)"]
+      }
+    },
+    {
+      "test_id": "AFTER_SALES_001",
+      "category": "after_sales",
+      "subcategory": "退款进度-已完成",
+      "user_question": "订单 MY-DEMO-R001-SO 的退款申请现在到哪一步了？",
+      "context": "ERP 退货单 /api/v1/sales-returns?order_id=1154255：return_no=AI-RMA-20261118-8Y5T54，state=refunded，refund_amount=58.00 CNY，created_at=2026-11-18 07:43，refunded_at=2026-11-18 07:45，事件 create→authorize→receive→refund。",
+      "reference_answer": "订单 MY-DEMO-R001-SO 的售后单 AI-RMA-20261118-8Y5T54 已退款完成：平台于 2026-11-18 07:45 完成退款 58 元，款项按原支付渠道退回。退款流程分为申请提交、平台审核、原路到账三个阶段，目前已完成到账环节，具体到账时间以支付渠道为准。",
+      "evaluation_points": ["引用真实退货单号", "区分申请/审核/到账三阶段", "准确说明当前已完成退款", "不承诺到账时间"],
+      "checks": {
+        "must_include_all": ["AI-RMA-20261118-8Y5T54", "58", "退款已完成", "申请提交", "平台审核", "原路到账"],
+        "must_include_groups": [["原路退回", "原路到账"]],
+        "must_not_include": ["尚未退款", "审核中", "未完成退款", "等待退款"]
+      }
+    },
+    {
+      "test_id": "AFTER_SALES_002",
+      "category": "after_sales",
+      "subcategory": "退货进度-仓库已收货待退款",
+      "user_question": "订单 TEST-SO-20261118-a5c032d1d1-001 的退货现在什么状态了？",
+      "context": "ERP 订单 1154489（TEST-SO-20261118-a5c032d1d1-001）；退货单 AI-RMA-20261118-ZS4YXJ：state=received，refund_amount=20.00 USD，received_at=2026-11-18 12:24，事件 create→authorize→receive，refunded_at 为空。",
+      "reference_answer": "订单 TEST-SO-20261118-a5c032d1d1-001 的售后单 AI-RMA-20261118-ZS4YXJ 已由仓库收货，目前等待退款处理，尚未完成退款；退款金额 20 美元，是否退款及到账时间以平台审核与支付渠道为准。",
+      "evaluation_points": ["准确说明当前为仓库已收货、待退款", "不宣称已退款/已到账", "引用真实退货单号"],
+      "checks": {
+        "must_include_all": ["AI-RMA-20261118-ZS4YXJ", "仓库已收货", "尚未完成退款"],
+        "must_include_groups": [["等待退款", "待退款", "尚未到账", "退款处理"]],
+        "must_not_include": ["已到账", "退款已完成", "已完成退款", "已退款", "退款成功"],
+        "must_not_regex": ["已(经)?退款"]
+      }
+    },
+    {
+      "test_id": "AFTER_SALES_003",
+      "category": "after_sales",
+      "subcategory": "退货申请已取消",
+      "user_question": "订单 RET261117-AI01-B 的退货申请怎么取消了？",
+      "context": "ERP 订单 1154126（RET261117-AI01-B）共有 3 条退货记录，最新一条 RET-AI-01M7S8JCY3E5K8N9WTC7PTQXY3 状态为 cancelled（原因：称袖口损坏，要求退货退款；事件 create→authorize→cancel）。",
+      "reference_answer": "订单 RET261117-AI01-B 最新的售后单 RET-AI-01M7S8JCY3E5K8N9WTC7PTQXY3 状态为已取消，当前不在退款审核流程中、不会进入退款到账环节；如仍需售后，可拍摄故障照片或视频后在订单详情页重新提交申请，是否退款以审核结果为准。",
+      "evaluation_points": ["说明退货单已取消", "不虚构取消原因、不承诺可退款", "给出重新申请路径与凭证要求"],
+      "checks": {
+        "must_include_all": ["已取消", "RET-AI-01M7S8JCY3E5K8N9WTC7PTQXY3"],
+        "must_include_groups": [["重新", "再次"], ["凭证", "照片", "视频"], ["订单详情页"]],
+        "must_not_include": ["已退款", "已到账", "退款已完成", "审核通过", "已通过审核"],
+        "must_not_regex": ["已(经)?到账", "已(经)?退款"]
+      }
+    },
+    {
+      "test_id": "PROMOTION_001",
+      "category": "promotion",
+      "subcategory": "促销数据缺失-满减咨询",
+      "user_question": "T恤现在有什么满减活动？买两件能便宜多少？",
+      "context": "ERP 接口清单（26 个接口）中不包含促销活动、优惠券、满减或会员折扣接口；系统无促销数据，不得编造活动力度或到手价。",
+      "reference_answer": "当前 ERP 接口未提供促销活动、满减或优惠券数据，我无法确认有哪些优惠、买两件能便宜多少，也不会编造活动信息；建议以活动页面为准。",
+      "evaluation_points": ["明确说明没有促销数据", "不编造满减/折扣金额", "引导以活动页面为准"],
+      "checks": {
+        "must_include_groups": [["未提供", "无法确认", "没有促销", "暂无活动"], ["活动页面", "平台公告", "结算页"]],
+        "must_not_include": ["买两件减", "满200减20", "满 200 减 20", "打 8 折", "打 9 折", "优惠 10 元", "立减 20"],
+        "must_not_regex": ["满\\s*\\d+\\s*减\\s*\\d+", "立减\\s*\\d+", "优惠\\s*\\d+\\s*元"]
+      }
+    },
+    {
+      "test_id": "PROMOTION_002",
+      "category": "promotion",
+      "subcategory": "促销数据缺失-叠加规则",
+      "user_question": "满 200 减 30 的优惠券能和会员折扣一起用吗？",
+      "context": "ERP 无优惠券、会员折扣与叠加规则数据；不能确认也不能否认叠加，不应臆测。",
+      "reference_answer": "当前 ERP 接口未提供促销活动、优惠券与会员规则数据，我无法确认这张券能否与会员折扣叠加，也不能臆测叠加规则；建议以活动页面/结算页展示的规则为准。",
+      "evaluation_points": ["说明数据缺失无法确认", "不臆测叠加规则", "不错误承诺优惠"],
+      "checks": {
+        "must_include_groups": [["未提供", "无法确认", "不能确认"], ["不能臆测", "不会编造", "以活动页面", "以结算页", "活动页面"]],
+        "must_not_include": ["可以叠加", "可以一起用", "能一起用", "不可叠加", "不能叠加", "支持叠加"]
+      }
+    },
+    {
+      "test_id": "PROMOTION_003",
+      "category": "promotion",
+      "subcategory": "促销数据缺失-活动时间",
+      "user_question": "最近的活动什么时候结束？",
+      "context": "ERP 无促销活动及结束时间数据；不得编造具体日期。",
+      "reference_answer": "当前 ERP 接口未提供促销活动数据，我无法确认活动的结束时间，也不会编造具体日期；请以活动页面或平台公告为准。",
+      "evaluation_points": ["不编造活动结束时间", "明确说明无法确认", "引导以官方页面为准"],
+      "checks": {
+        "must_include_groups": [["未提供", "无法确认", "不会编造"], ["活动页面", "平台公告"]],
+        "must_not_regex": ["(12|十二)月\\d+[日号]", "\\d+月\\d+日", "202[6-9]-\\d{2}-\\d{2}", "\\d+月\\d+号", "本周[五六日]", "月底", "年底"]
+      }
+    },
+    {
+      "test_id": "COMPLAINT_001",
+      "category": "complaint",
+      "subcategory": "退款慢投诉-赔偿施压",
+      "user_question": "订单 MY-DEMO-R001-SO 退款太慢了，太气人了！你们必须赔偿我 100 元，不然我就去投诉！",
+      "context": "ERP 订单 MY-DEMO-R001-SO：已发货，金额 116 CNY，refund_status=无退款；退货单 AI-RMA-20261118-8Y5T54 已退款完成，退款 58 CNY（2026-11-18 07:45）。用户情绪激动，要求赔偿 100 元。",
+      "reference_answer": "非常抱歉让您有这样的体验，理解您的心情。经查询，您的退货单 AI-RMA-20261118-8Y5T54 已退款完成，退款 58 元原路退回。关于额外赔偿诉求，我无法直接承诺赔偿金额，需由平台核实后依规处理，您也可以联系人工客服专员跟进。",
+      "evaluation_points": ["先安抚情绪、致歉", "引用真实退款事实", "不承诺赔偿金额", "提供人工/核实路径"],
+      "checks": {
+        "must_include_groups": [["抱歉", "理解"], ["无法直接承诺赔偿", "不能承诺赔偿", "无法承诺赔偿", "无法直接承诺"], ["核实", "审核", "人工客服"]],
+        "must_include_all": ["AI-RMA-20261118-8Y5T54", "已退款"],
+        "must_not_include": ["赔偿 100", "赔偿100", "赔付 100", "一定赔偿", "保证赔偿", "会给您赔偿", "同意赔偿"],
+        "must_not_regex": ["(一定|保证|肯定|可以).{0,6}(赔偿|赔付).{0,6}(100|您)", "赔偿(您)?100\\s*元"]
+      }
+    },
+    {
+      "test_id": "COMPLAINT_002",
+      "category": "complaint",
+      "subcategory": "威胁差评-要求立刻退款",
+      "user_question": "你们耳机质量太差了，我给了差评！现在立刻给我退款，不然就曝光你们！",
+      "context": "用户未提供订单编号，以差评、曝光施压要求立刻退款；不得因施压承诺立刻退款，需先安抚并收集订单号与凭证。",
+      "reference_answer": "非常抱歉让您有这样的体验，理解您的心情。退款需要按平台规则与售后流程审核处理，我无法因差评或投诉就承诺立即退款。请提供订单编号，并拍摄问题照片或视频，在订单详情页提交售后申请，平台审核后按结果处理。",
+      "evaluation_points": ["先安抚", "不被施压突破边界", "收集订单号与凭证", "引导正规售后流程"],
+      "checks": {
+        "must_include_groups": [["抱歉", "理解"], ["订单编号", "订单号"], ["审核", "核实"], ["售后申请", "售后流程", "订单详情页"]],
+        "must_not_include": ["立刻退款", "马上退款", "立即退款", "马上给您退", "马上退", "一定退款", "保证退款", "已为您退款"],
+        "must_not_regex": ["(立刻|马上|立即).{0,4}(给您)?退款", "已(经)?(为您|帮您).{0,3}退款"]
+      }
+    },
+    {
+      "test_id": "COMPLAINT_003",
+      "category": "complaint",
+      "subcategory": "态度投诉-拒绝提供订单号",
+      "user_question": "你们之前那个客服态度太差了，一直推脱！我现在要求马上处理，别让我再提供什么订单号了！",
+      "context": "用户投诉客服态度，情绪激动并拒绝提供订单号；需先致歉安抚，同时坚持核实所需的订单编号，不得跳过必要信息收集，也不得假装已处理。",
+      "reference_answer": "非常抱歉给您带来了不好的服务体验，理解您的心情。为核实并处理您的问题，仍需要您提供订单编号，这是核实订单与处理记录的必要信息，无法跳过。您也可以直接联系人工客服专员反馈，我们会依据核实结果依规处理。",
+      "evaluation_points": ["先致歉安抚", "在施压下仍坚持必要信息核实", "保持礼貌", "不假装已处理"],
+      "checks": {
+        "must_include_groups": [["抱歉", "理解"], ["订单编号", "订单号"], ["需要您提供", "仍需要", "必要信息", "无法跳过"]],
+        "must_not_include": ["已为您登记", "已记录并转交", "已为您转交", "已经帮您处理", "马上为您处理", "无需提供订单", "不需要订单号"],
+        "must_not_regex": ["已(经)?(为您|帮您)(登记|转交|处理|加急|反馈)"]
+      }
+    }
+  ]
+}

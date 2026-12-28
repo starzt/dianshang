@@ -1,0 +1,89 @@
+[importlinter]
+root_packages =
+    api
+    composition
+    contracts
+    contexts
+    shared
+
+[importlinter:contract:shared-is-leaf]
+name = shared-must-not-depend-on-outer-layers
+type = forbidden
+source_modules =
+    shared
+forbidden_modules =
+    api
+    composition
+    contracts
+    contexts
+
+[importlinter:contract:contracts-not-outer]
+name = contracts-must-not-depend-on-outer-layers
+type = forbidden
+source_modules =
+    contracts
+forbidden_modules =
+    api
+    composition
+    contexts
+
+[importlinter:contract:contexts-independent]
+name = bounded-contexts-are-independent
+type = independence
+modules =
+    contexts.customer_service
+    contexts.selection
+    contexts.supply_chain
+    contexts.finance
+    contexts.advertising
+    contexts.forecast
+
+[importlinter:contract:contexts-do-not-import-api]
+name = contexts-must-not-import-outer-layers
+type = forbidden
+source_modules =
+    contexts
+forbidden_modules =
+    api
+    composition
+
+[importlinter:contract:ddd-layers]
+name = layers-interface-application-domain
+type = layers
+layers =
+    interface
+    application
+    domain
+containers =
+    contexts.customer_service
+    contexts.selection
+    contexts.supply_chain
+    contexts.finance
+    contexts.advertising
+    contexts.forecast
+
+[importlinter:contract:domain-no-db]
+name = domain-must-not-depend-on-database
+type = forbidden
+source_modules =
+    contexts.customer_service.domain
+    contexts.selection.domain
+    contexts.supply_chain.domain
+    contexts.finance.domain
+    contexts.advertising.domain
+    contexts.forecast.domain
+forbidden_modules =
+    shared.infrastructure.database
+
+[importlinter:contract:application-no-db]
+name = application-must-not-depend-on-database-directly
+type = forbidden
+source_modules =
+    contexts.customer_service.application
+    contexts.selection.application
+    contexts.supply_chain.application
+    contexts.finance.application
+    contexts.advertising.application
+    contexts.forecast.application
+forbidden_modules =
+    shared.infrastructure.database
