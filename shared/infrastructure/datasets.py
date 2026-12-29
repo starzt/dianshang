@@ -215,11 +215,47 @@ def load_sales_daily(date_from: str, date_to: str, sku: str | None = None, force
     return _memo(f"sales_daily_{date_from}_{date_to}_{sku or 'ALL'}", force, _load)
 
 
-def load_orders_window(date_from: str, date_to: str, force: bool = False) -> dict:
+def load_orders_window(date_from: str, date_to: str, force: bool = False, max_items: int | None = None) -> dict:
     """按日期窗口分页拉取销售订单（用于近期真实销量/趋势计算）。"""
-    return _memo(f"orders_{date_from}_{date_to}", force,
+    key = f"orders_{date_from}_{date_to}_{max_items}"
+    return _memo(key, force,
                  lambda: client().paged("/api/v1/sales-orders", {"date_from": date_from, "date_to": date_to},
-                                        ttl=1800, force=force))
+                                        max_items=max_items, ttl=1800, force=force))
+
+
+def load_sales_orders_for_sku(sku: str, date_from: str, date_to: str, max_items: int = 2000,
+                              force: bool = False) -> dict:
+    """按 SKU + 日期窗口读取销售订单（含 economics 经济快照），仅保留 item_list 精确包含该 SKU 的订单。"""
+    sku_norm = str(sku or "").strip()
+    key = f"orders_sku_{sku_norm}_{date_from}_{date_to}_{max_items}"
+    res = _memo(key, force, lambda: client().paged(
+        "/api/v1/sales-orders", {"q": sku_norm, "date_from": date_from, "date_to": date_to},
+        max_items=max_items, ttl=1800, force=force))
+    items = [o for o in (res.get("items") or [])
+             if any(str(i.get("sku") or "").strip().casefold() == sku_norm.casefold()
+                    for i in (o.get("item_list") or []))]
+    out = dict(res)
+    out["items"] = items
+    out["sku"] = sku_norm
+    out["matched_total"] = len(items)
+    out["source_total"] = res.get("total", len(res.get("items") or []))
+    return out
+
+
+def find_exchange_history_for_order(order_sn: str | None = None, order_id: int | str | None = None,
+                                    force: bool = False) -> dict | None:
+    """按 order_sn / order_id 查询该订单保存的历史汇率（不使用未来/当前汇率替代）。"""
+    params: dict[str, Any] = {"limit": 5}
+    if order_sn:
+        params["order_sn"] = str(order_sn).strip()
+    if order_id not in (None, ""):
+        params["order_id"] = str(order_id)
+    if len(params) == 1:
+        return None
+    key = f"fx_hist_order_{params.get('order_sn', '')}_{params.get('order_id', '')}"
+    res = _memo(key, force, lambda: client().get("/api/v1/exchange-rates/history", params, ttl=21600, force=force))
+    items = res.get("items") or []
+    return items[0] if items else None
 
 
 def recent_window(force: bool = False) -> tuple[str, str, str]:
@@ -359,10 +395,14 @@ def find_shipment_by_tracking(tracking_no: str) -> dict | None:
     return None
 
 
+def ar_rows_for_order(order_sn: str) -> list[dict]:
+    res = client().get("/api/v1/accounts-receivable", {"order_sn": order_sn, "limit": 50}, ttl=900)
+    return res.get("items") or []
+
+
 def ar_for_order(order_sn: str) -> dict | None:
-    res = client().get("/api/v1/accounts-receivable", {"order_sn": order_sn, "limit": 5}, ttl=900)
-    items = res.get("items") or []
-    return items[0] if items else None
+    rows = ar_rows_for_order(order_sn)
+    return rows[0] if rows else None
 
 
 def ap_for_order(order_sn: str) -> dict | None:

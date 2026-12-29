@@ -25,6 +25,10 @@ def ar_for_order(order_sn: str):
     return _ds.ar_for_order(order_sn)
 
 
+def ar_rows_for_order(order_sn: str):
+    return _ds.ar_rows_for_order(order_sn)
+
+
 def load_ap(force: bool = False):
     return _ds.load_ap(force=force)
 
@@ -57,8 +61,20 @@ def load_sales_monthly(months: int = 12, force: bool = False):
     return _ds.load_sales_monthly(months=months, force=force)
 
 
-def load_orders_window(date_from: str, date_to: str):
-    return _ds.load_orders_window(date_from, date_to)
+def load_orders_window(date_from: str, date_to: str, max_items: int | None = None):
+    return _ds.load_orders_window(date_from, date_to, max_items=max_items)
+
+
+def load_sales_orders_for_sku(sku: str, date_from: str, date_to: str, max_items: int = 2000):
+    return _ds.load_sales_orders_for_sku(sku, date_from, date_to, max_items=max_items)
+
+
+def find_exchange_history_for_order(order_sn: str | None = None, order_id=None):
+    return _ds.find_exchange_history_for_order(order_sn, order_id)
+
+
+def load_ad_traffic(month: str, dimension: str = "keywords"):
+    return _ds.load_ad_traffic(month, dimension=dimension)
 
 
 def parse_sales_rows(rows):

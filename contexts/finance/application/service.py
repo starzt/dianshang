@@ -12,8 +12,9 @@
 """
 from __future__ import annotations
 
-from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from concurrent.futures import ThreadPoolExecutor
 import re
 import uuid
 from typing import Any
@@ -54,6 +55,48 @@ def _money(v) -> float:
     return float(round(_D(v), 2))
 
 
+def _dec_opt(v) -> Decimal | None:
+    return profit_mod.parse_decimal(v)
+
+
+def _money_opt(v) -> float | None:
+    d = _dec_opt(v)
+    return float(d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if d is not None else None
+
+
+def _period_range(payload: dict[str, Any], default_recent: bool = True) -> tuple[str, str, str | None]:
+    """解析 period(YYYY-MM) 或 date_from/date_to；缺省时取最近有数据月份。"""
+    period = str(payload.get("period") or "").strip()
+    if period:
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period):
+            raise AgentError("INVALID_PAYLOAD", "period 格式必须为 YYYY-MM")
+        y, m = int(period[:4]), int(period[5:7])
+        start = date(y, m, 1)
+        end = (date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)) - timedelta(days=1)
+        return start.isoformat(), end.isoformat(), period
+    df = str(payload.get("date_from") or "").strip()
+    dt = str(payload.get("date_to") or "").strip()
+    if df or dt:
+        try:
+            start = date.fromisoformat(df)
+            end = date.fromisoformat(dt)
+        except ValueError as exc:
+            raise AgentError("INVALID_PAYLOAD", "date_from / date_to 必须为 YYYY-MM-DD") from exc
+        if start > end:
+            raise AgentError("INVALID_PAYLOAD", "date_from 不能晚于 date_to")
+        return start.isoformat(), end.isoformat(), None
+    if default_recent:
+        try:
+            _, _, latest = ds.recent_window()
+            y, m = int(latest[:4]), int(latest[5:7])
+            start = date(y, m, 1)
+            end = (date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)) - timedelta(days=1)
+            return start.isoformat(), end.isoformat(), latest
+        except Exception:  # noqa: BLE001
+            pass
+    raise AgentError("INVALID_PAYLOAD", "需要 period(YYYY-MM) 或 date_from/date_to")
+
+
 class FinanceService:
     """利润与对账应用服务（由 interface.agent.FinanceAgent 暴露）。"""
     id = "finance"
@@ -66,8 +109,10 @@ class FinanceService:
     actions = {
         "reconcile": {"label": "执行对账", "description": "应付全量 + 应收 CNY 全量 + 应收 USD 抽样 + 发票 + 汇率 + 销售报表核对", "params": {}},
         "sku_performance": {"label": "SKU 订单与利润", "description": "按 SKU 和下单日期查询 ERP 订单明细与贡献利润"},
+        "sku_profit_bridge": {"label": "SKU 利润桥（economics）", "description": "按 SKU + 周期读取 sales-orders.economics 逐单经济快照汇总利润桥（fee 合并、历史汇率、缺失不按0）", "params": {"sku": "如 TEE-RD-XL", "period": "YYYY-MM，如 2026-09", "store_name": "可选", "ad_fee": "可选店铺级广告费"}},
+        "settlement_reconcile": {"label": "结算对账（订单 vs 应收）", "description": "订单毛额 economics.gross_cents vs ERP 应收 due_amount 对账，差异/未匹配/退款单分流/待核实", "params": {"period": "YYYY-MM 或 date_from/date_to", "sku": "可选", "store_name": "可选", "max_orders": "最多核对订单数"}},
         "order_check": {"label": "单笔核对", "description": "按销售订单号或采购单号，核对订单 / 应收(应付) / 退货 / 发票", "params": {"order_no": "如 CS-DEMO-20261119-001 或 RPL-20261214-drf_eb477970"}},
-        "profit_bridge": {"label": "利润桥", "description": "四类口径与扣费范围表、Decimal 利润桥与贡献率（FR-042~045）"},
+        "profit_bridge": {"label": "利润桥", "description": "四类口径与扣费范围表、Decimal 利润桥与贡献率；传 order_no 时读取该订单 economics（FR-042~045）"},
         "fx_convert": {"label": "汇率折算", "description": "按 1 USD = rate CNY 折算 CNY 成本，缺来源/日期即停（FR-044）"},
         "multi_sku_margin": {"label": "多 SKU 合计", "description": "先汇总金额再算贡献率，不对利润率取平均（FR-046）"},
         "sensitivity": {"label": "敏感性分析", "description": "退款/广告/成本单因素 +50 对利润的影响与责任动作（FR-053）"},
@@ -83,6 +128,10 @@ class FinanceService:
             return self._reconcile(payload)
         if action == "sku_performance":
             return self._sku_performance(payload)
+        if action == "sku_profit_bridge":
+            return self._sku_profit_bridge(payload)
+        if action == "settlement_reconcile":
+            return self._settlement_reconcile(payload)
         if action == "order_check":
             return self._order_check(payload)
         if action == "profit_bridge":
@@ -214,6 +263,202 @@ class FinanceService:
             meta={"engine": "erp-reports"},
         )
 
+    def _sku_profit_bridge(self, payload: dict[str, Any]) -> AgentResult:
+        sku = str(payload.get("sku") or "").strip()
+        if not sku:
+            raise AgentError("INVALID_PAYLOAD", "sku 不能为空")
+        date_from, date_to, period = _period_range(payload)
+        store_name = str(payload.get("store_name") or "").strip()
+        max_items = int(payload.get("max_items") or 2000)
+        if isinstance(payload.get("orders"), list):
+            res = {"items": list(payload["orders"]), "total": len(payload["orders"]),
+                   "matched_total": len(payload["orders"]), "source_total": len(payload["orders"]),
+                   "complete": True, "source": "payload(demo)"}
+            orders = [o for o in res["items"] if any(
+                str(i.get("sku") or "").strip().casefold() == sku.casefold() for i in (o.get("item_list") or []))]
+            res["items"] = orders
+            res["matched_total"] = len(orders)
+        else:
+            try:
+                res = ds.load_sales_orders_for_sku(sku, date_from, date_to, max_items=max_items)
+            except ERPError as exc:
+                raise AgentError("DATA_UNAVAILABLE", f"ERP 销售订单暂不可用：{exc.message}", 503) from exc
+            orders = list(res.get("items") or [])
+        if store_name:
+            orders = [o for o in orders if store_name.casefold() in str(o.get("store_name") or "").casefold()]
+        ad_fee = payload.get("ad_fee")
+        ad_basis = payload.get("ad_fee_basis")
+        ad_status = payload.get("ad_fee_status")
+        if ad_fee in (None, "") and orders:
+            stores = sorted({str(o.get("store_name") or "").strip() for o in orders if str(o.get("store_name") or "").strip()})
+            months: list[str] = []
+            try:
+                sy, sm = int(date_from[:4]), int(date_from[5:7])
+                ey, em = int(date_to[:4]), int(date_to[5:7])
+                while (sy, sm) <= (ey, em):
+                    months.append(f"{sy:04d}-{sm:02d}")
+                    sm += 1
+                    if sm > 12:
+                        sy += 1
+                        sm = 1
+            except (ValueError, TypeError):
+                months = []
+            if len(stores) == 1 and months:
+                try:
+                    currencies = {str(o.get("currency") or "").upper() for o in orders if o.get("currency")}
+                    total = Decimal("0")
+                    matched_rows = 0
+                    currency_mismatch = False
+                    for month in months:
+                        traffic = ds.load_ad_traffic(month, dimension="keywords")
+                        for row in traffic.get("items") or []:
+                            cname = str(row.get("campaign_name") or "")
+                            if stores[0].casefold() not in cname.casefold():
+                                continue
+                            rcur = str(row.get("currency") or "").upper()
+                            if currencies and rcur and rcur not in currencies:
+                                currency_mismatch = True
+                                continue
+                            if row.get("spend_cents") not in (None, ""):
+                                total += _D(row.get("spend_cents")) / Decimal("100")
+                                matched_rows += 1
+                            elif row.get("spend") not in (None, ""):
+                                total += _D(row.get("spend"))
+                                matched_rows += 1
+                    if matched_rows and not currency_mismatch:
+                        ad_fee = float(total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+                        ad_basis = (f"店铺级：{stores[0]} {date_from}~{date_to} 广告花费合计"
+                                    f"（{', '.join(months)}，campaign 名称匹配，非单 SKU 精确分摊）")
+                        ad_status = "已扣（店铺级）"
+                    else:
+                        ad_basis = f"店铺 {stores[0]} {date_from}~{date_to} 未匹配到同币种广告花费，标记未知/未分摊"
+                except ERPError:
+                    ad_basis = "ERP 广告明细接口暂不可用，广告费标记未知/未分摊"
+        if ad_fee in (None, ""):
+            ad_status = ad_status or ad_basis or "未知（未分摊，不按 0 计入完整利润）"
+        result = profit_mod.aggregate_sku_profit_bridge(
+            orders, sku, period or f"{date_from}~{date_to}", ad_fee=ad_fee,
+            ad_fee_basis=ad_basis, ad_fee_status=ad_status, as_of=payload.get("as_of"))
+        result.update({
+            "date_from": date_from, "date_to": date_to, "store_name": store_name or None,
+            "fetch_total": res.get("source_total", len(orders)), "fetch_complete": res.get("complete"),
+            "source_total": res.get("source_total", len(orders)),
+            "source": res.get("source", "erp"),
+        })
+        summary = (f"SKU {sku}（{period or date_from + '~' + date_to}）：订单 {result.get('checked_orders', 0)} 笔"
+                   f"（缺失 economics {result.get('missing_count', 0)} 笔），净销售 {result.get('net_sales')} · "
+                   f"贡献利润 {result.get('contribution_profit')} · 贡献率 {result.get('contribution_rate')}%"
+                   + ("" if result.get("profit_complete") else "（含未知/未分摊项，非完整利润）"))
+        return AgentResult(agent=self.id, action="sku_profit_bridge", summary=summary, data=result,
+                           warnings=([f"{result.get('missing_count')} 笔订单缺少/无法解析 economics，未按 0 计入"] if result.get("missing_count") else []),
+                           meta={"engine": "decimal-economics"})
+
+    def _settlement_reconcile(self, payload: dict[str, Any]) -> AgentResult:
+        date_from, date_to, period = _period_range(payload)
+        sku = str(payload.get("sku") or "").strip()
+        store_name = str(payload.get("store_name") or "").strip()
+        try:
+            max_orders = max(1, min(int(payload.get("max_orders") or 50), 300))
+        except (TypeError, ValueError) as exc:
+            raise AgentError("INVALID_PAYLOAD", "max_orders 必须为整数") from exc
+        scan_limit = min(max(max_orders * 10, 300), 2000)
+        if isinstance(payload.get("orders"), list):
+            res = {"items": list(payload["orders"]), "total": len(payload["orders"]),
+                   "source_total": len(payload["orders"]), "complete": True, "source": "payload(demo)"}
+            orders_all = list(res["items"])
+            if sku:
+                orders_all = [o for o in orders_all if any(
+                    str(i.get("sku") or "").strip().casefold() == sku.casefold() for i in (o.get("item_list") or []))]
+            res["items"] = orders_all
+            res["total"] = len(orders_all)
+            res["source_total"] = len(orders_all)
+        else:
+            try:
+                if sku:
+                    res = ds.load_sales_orders_for_sku(sku, date_from, date_to, max_items=scan_limit)
+                else:
+                    res = ds.load_orders_window(date_from, date_to, max_items=scan_limit)
+            except ERPError as exc:
+                raise AgentError("DATA_UNAVAILABLE", f"ERP 销售订单暂不可用：{exc.message}", 503) from exc
+            orders_all = list(res.get("items") or [])
+        if store_name:
+            orders_all = [o for o in orders_all if store_name.casefold() in str(o.get("store_name") or "").casefold()]
+        fetch_total = res.get("source_total", res.get("total")) if sku else res.get("total")
+        # 优先选取带 economics 的订单进行对账（避免最近订单批量缺 economics 时页面没有可核对样本）；
+        # 不足 max_orders 时再补入缺失 economics 的订单以显式暴露缺失。
+        with_econ = [o for o in orders_all
+                     if isinstance(o.get("economics"), dict) and o["economics"].get("gross_cents") not in (None, "")]
+        missing_econ_all = [o for o in orders_all
+                            if not (isinstance(o.get("economics"), dict) and o["economics"].get("gross_cents") not in (None, ""))]
+        if with_econ:
+            orders = with_econ[:max_orders]
+            if len(orders) < max_orders:
+                orders += missing_econ_all[:max_orders - len(orders)]
+        else:
+            orders = missing_econ_all[:max_orders]
+        scan_meta = {
+            "scan_limit": scan_limit, "scanned_orders": len(orders_all),
+            "scanned_with_economics": len(with_econ),
+            "scanned_missing_economics": len(missing_econ_all),
+            "missing_examples": [{"order_sn": str(o.get("order_sn") or ""),
+                                  "reason": "缺少 economics 经济快照（gross_cents），不按 0 计算预期"}
+                                 for o in missing_econ_all[:10]],
+        }
+        ar_records_payload = payload.get("ar_records")
+        ar_map_provided: dict[str, list[dict]] = {}
+        if isinstance(ar_records_payload, list):
+            for row in ar_records_payload:
+                if isinstance(row, dict) and row.get("order_sn"):
+                    ar_map_provided.setdefault(str(row.get("order_sn")), []).append(row)
+        records: list[dict[str, Any]] = []
+        if ar_map_provided:
+            for o in orders:
+                sn = str(o.get("order_sn") or "")
+                records.append({"order": o, "ar_rows": ar_map_provided.get(sn, [])})
+        else:
+            def _fetch(sn: str):
+                try:
+                    return sn, ds.ar_rows_for_order(sn), None
+                except ERPError as exc:
+                    return sn, [], exc.message
+
+            sNs = [str(o.get("order_sn") or "") for o in orders]
+            ar_results: dict[str, tuple[list[dict], str | None]] = {}
+            if sNs:
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    for sn, ar_rows, err in pool.map(_fetch, sNs):
+                        ar_results[sn] = (ar_rows or [], err)
+            for o in orders:
+                sn = str(o.get("order_sn") or "")
+                ar_rows, err = ar_results.get(sn, ([], None))
+                records.append({"order": o, "ar_rows": ar_rows, "ar_error": err})
+        extra_settlements = payload.get("settlements") or payload.get("ar_rows") or []
+        if not isinstance(extra_settlements, list):
+            extra_settlements = []
+        if isinstance(ar_records_payload, list):
+            extra_settlements = list(extra_settlements) + list(ar_records_payload)
+        result = profit_mod.reconcile_orders_with_ar(
+            records, extra_settlements=extra_settlements, period_label=period or f"{date_from}~{date_to}")
+        result.update({
+            "date_from": date_from, "date_to": date_to, "sku": sku or None,
+            "store_name": store_name or None, "fetch_total": fetch_total,
+            "fetch_complete": res.get("complete"), "max_orders": max_orders,
+            "orders_returned": len(orders),
+            "truncated": bool(fetch_total and len(orders_all) < int(fetch_total or 0)),
+            "source": res.get("source", "erp"),
+            **scan_meta,
+        })
+        if not extra_settlements:
+            result["unmatched_actual_note"] = "未提供额外应收/结算记录集合时，仅能识别「有预期无结算」；「有结算无预期」需提供 settlements/ar_records"
+        summary = (f"结算对账 {period or date_from + '~' + date_to}：核对订单 {result.get('checked_orders', 0)} 笔，"
+                   f"匹配对平 {result.get('matched_count', 0)}，差异 {result.get('diff_count', 0)}，"
+                   f"有预期无结算 {result.get('unmatched_expected_count', 0)}，有结算无预期 {result.get('unmatched_actual_count', 0)}，"
+                   f"退款单分流 {result.get('refund_order_count', 0)}，待核实 {result.get('pending_review_count', 0)}，"
+                   f"缺 economics {result.get('missing_economics_count', 0)}")
+        return AgentResult(agent=self.id, action="settlement_reconcile", summary=summary, data=result,
+                           warnings=([result["unmatched_actual_note"]] if result.get("unmatched_actual_note") else []),
+                           meta={"engine": "order-ar-reconciliation"})
+
     def _review_confirm(self, payload: dict[str, Any]) -> AgentResult:
         """财务复核差异并认定原因：必须差异引用 + 原因 + 至少一条证据（不替代会计确认）。"""
         diff_ref = str(payload.get("diff_ref") or "").strip()
@@ -270,20 +515,20 @@ class FinanceService:
             order = ds.find_order(str(payload["order_no"]))
             if not order:
                 raise AgentError("NOT_FOUND", f"未找到订单：{payload['order_no']}", 404)
-            returns = ds.returns_for_order(order.get("id"))
-            refunded = sum(float(r.get("refund_amount") or 0) for r in returns if r.get("state") == "refunded")
-            # ERP 当前未提供逐单商品成本与完整费用明细 → 按 FR-047 停止认定，不把缺成本按 0
-            return AgentResult(agent=self.id, action="profit_bridge",
-                               summary="该订单缺少逐单商品成本与完整费用明细，停止输出完整贡献利润",
-                               data={"status": "STOPPED", "order_no": payload["order_no"],
-                                     "stop_reason": "缺商品成本 / 逐单费用明细（历史批次大量缺经济明细），不把缺成本按 0 当完整利润",
-                                     "gross_sales": order.get("amount"), "currency": order.get("currency"),
-                                     "refund": refunded,
-                                     "deduction_scope": profit_mod.deduction_scope("贡献利润", {"商品成本": "未知", "平台费": "未知", "履约费": "未知", "广告费": "未扣"}),
-                                     "missing_detail_count": 1, "missing_order_range": [payload["order_no"]],
-                                     "next_evidence": ["补齐该订单商品成本（含币种与历史汇率）", "补齐平台费/履约费/广告费明细"],
-                                     "caliber_note": "线上贡献利润口径 = 净结算 − 按历史汇率折算的售出成本；与课堂利润非同一口径"},
-                               warnings=["关键成本/费用明细缺失，停止认定"], meta={"engine": "decimal-profit"})
+            res = profit_mod.profit_bridge_from_economics(
+                order, ad_fee=payload.get("ad_fee"), ad_fee_basis=payload.get("ad_fee_basis"),
+                ad_fee_status=payload.get("ad_fee_status"), as_of=payload.get("as_of"))
+            if res.get("status") == "STOPPED":
+                return AgentResult(agent=self.id, action="profit_bridge",
+                                   summary=res.get("stop_reason") or "停止输出完整贡献利润",
+                                   data=res, warnings=[res.get("stop_reason") or "未提供完整 economics"],
+                                   meta={"engine": "decimal-economics"})
+            return AgentResult(
+                agent=self.id, action="profit_bridge",
+                summary=(f"订单 {res.get('order_sn')}（economics）：净销售 {res.get('net_sales')} · "
+                         f"贡献利润 {res.get('contribution_profit')} · 贡献率 {res.get('contribution_rate')}%"
+                         + ("" if res.get("profit_complete") else "（广告费未知/未分摊，非完整利润）")),
+                data=res, meta={"engine": "decimal-economics"})
         res = profit_mod.profit_bridge(
             gross_sales=payload.get("gross_sales", 0), discount=payload.get("discount", 0),
             refund=payload.get("refund", 0), cogs_usd=payload.get("cogs_usd"),
@@ -705,32 +950,81 @@ class FinanceService:
         chk("订单金额与商品明细合计一致", abs(amount - items_total) <= _TOL,
             f"订单金额 {amount:.2f} {currency}，明细数量×单价合计 {items_total:.2f} {currency}", "high")
 
+        pending_review: list[dict[str, Any]] = []
+
+        def pend_check(name: str, detail: str) -> None:
+            checks.append({"name": name, "passed": False, "pending_review": True, "detail": detail})
+            pending_review.append({"name": name, "detail": detail})
+
+        def _return_actual_refund(r: dict[str, Any]) -> tuple[Decimal | None, str | None]:
+            rv = r.get("refund_view") if isinstance(r.get("refund_view"), dict) else None
+            if rv:
+                actual = rv.get("actual") if isinstance(rv.get("actual"), dict) else {}
+                return _dec_opt(actual.get("amount")), rv.get("evidence_status")
+            # 兼容没有 refund_view 的旧数据：仅已退款状态取顶层 refund_amount
+            if (r.get("state") or "") == "refunded":
+                return _dec_opt(r.get("refund_amount")), None
+            return Decimal("0"), None
+
+        refund_total = Decimal("0")
+        refund_actual_rows = []
+        for r in returns:
+            amt, ev = _return_actual_refund(r)
+            if amt is not None and amt > 0:
+                refund_total += amt
+                refund_actual_rows.append({"return_no": r.get("return_no"), "actual_refund": float(amt), "evidence_status": ev})
         ar_info = None
-        refunded_returns = [r for r in returns if (r.get("state") or "") == "refunded"]
-        refund_total = sum((_D(r.get("refund_amount")) for r in refunded_returns), Decimal("0"))
         if ar:
-            ar_info = {"order_sn": ar.get("order_sn"), "currency": ar.get("currency"), "ordered_amount": _money(ar.get("ordered_amount")),
-                       "due_amount": _money(ar.get("due_amount")), "recorded_paid": _money(ar.get("recorded_paid")),
-                       "reversed_amount": _money(ar.get("reversed_amount")), "balance": _money(ar.get("balance")),
-                       "evidence_status": ar.get("evidence_status"), "order_status": ar.get("order_status")}
-            chk("应收订单金额与销售订单一致",
-                abs(_D(ar.get("ordered_amount")) - amount) <= _TOL and (ar.get("currency") or "") == currency,
-                f"应收 ordered_amount={ar.get('ordered_amount')} {ar.get('currency')}，订单金额={amount:.2f} {currency}", "high")
-            due, paid, bal = _D(ar.get("due_amount")), _D(ar.get("recorded_paid")), _D(ar.get("balance"))
-            chk("应收余额勾稽（balance = due − paid）", abs((due - paid) - bal) <= _TOL,
-                f"due={due:.2f}，paid={paid:.2f}，balance={bal:.2f}")
-            chk("已收金额不超过应收", paid <= due + _TOL, f"paid={paid:.2f}，due={due:.2f}")
-            if (ar.get("evidence_status") or "") != "verified":
-                chk("应收凭证已验证", False, f"evidence_status={ar.get('evidence_status')}", "low")
-            chk("应收冲减与已退款退货金额一致", abs(_D(ar.get("reversed_amount")) - refund_total) <= _TOL,
-                f"应收 reversed_amount={ar.get('reversed_amount')}，已完成退款退货合计 {refund_total:.2f} {currency}")
+            ordered_d = _dec_opt(ar.get("ordered_amount"))
+            due_d = _dec_opt(ar.get("due_amount"))
+            paid_d = _dec_opt(ar.get("recorded_paid"))
+            rev_d = _dec_opt(ar.get("reversed_amount"))
+            bal_d = _dec_opt(ar.get("balance"))
+            unknown = [k for k, v in (("due_amount", due_d), ("recorded_paid", paid_d),
+                                      ("reversed_amount", rev_d), ("balance", bal_d)) if v is None]
+            ar_info = {"order_sn": ar.get("order_sn"), "currency": ar.get("currency"),
+                       "ordered_amount": _money_opt(ar.get("ordered_amount")),
+                       "due_amount": _money_opt(ar.get("due_amount")),
+                       "recorded_paid": _money_opt(ar.get("recorded_paid")),
+                       "reversed_amount": _money_opt(ar.get("reversed_amount")),
+                       "balance": _money_opt(ar.get("balance")),
+                       "evidence_status": ar.get("evidence_status"), "order_status": ar.get("order_status"),
+                       "unknown_fields": unknown}
+            if ordered_d is None or due_d is None:
+                pend_check("应收订单金额与销售订单一致", "应收 ordered_amount/due_amount 缺失，保留待核实（不按 0 处理）")
+            else:
+                chk("应收订单金额与销售订单一致",
+                    abs(ordered_d - amount) <= _TOL and (ar.get("currency") or "") == currency,
+                    f"应收 ordered_amount={ar.get('ordered_amount')} {ar.get('currency')}，订单金额={amount:.2f} {currency}", "high")
+            if due_d is not None and paid_d is not None and bal_d is not None:
+                chk("应收余额勾稽（balance = due − paid）", abs((due_d - paid_d) - bal_d) <= _TOL,
+                    f"due={due_d:.2f}，paid={paid_d:.2f}，balance={bal_d:.2f}")
+            else:
+                pend_check("应收余额勾稽（balance = due − paid）",
+                           f"应收字段缺失（{', '.join(unknown) or 'due_amount/recorded_paid/balance'}），保留待核实，不按 0 处理")
+            if due_d is not None and paid_d is not None:
+                chk("已收金额不超过应收", paid_d <= due_d + _TOL, f"paid={paid_d:.2f}，due={due_d:.2f}")
+            else:
+                pend_check("已收金额不超过应收", "应收 due_amount/recorded_paid 缺失，保留待核实")
+            ev_status = str(ar.get("evidence_status") or "")
+            if ev_status == "verified":
+                checks.append({"name": "应收凭证已验证", "passed": True, "detail": f"evidence_status={ev_status}"})
+            elif ev_status in ("mismatch", "", "unknown", "待核实"):
+                pend_check("应收凭证已验证", f"evidence_status={ev_status or '缺失'}，应收记录保留待核实（不代表订单已收款）")
+            else:
+                chk("应收凭证已验证", False, f"evidence_status={ev_status}", "low")
+            if rev_d is not None:
+                chk("应收冲减与已退款退货金额一致", abs(rev_d - refund_total) <= _TOL,
+                    f"应收 reversed_amount={ar.get('reversed_amount')}，已完成退款退货合计 {refund_total:.2f} {currency}")
+            else:
+                pend_check("应收冲减与已退款退货金额一致", "应收 reversed_amount 缺失，保留待核实（不按 0 处理）")
             chk("应收状态与订单状态一致", (ar.get("order_status") or "") == (order.get("status_text") or ""),
                 f"应收状态={ar.get('order_status')}，订单状态={order.get('status_text')}")
         else:
             chk("存在对应应收记录", False, "未查询到该订单的应收记录", "medium")
 
         refund_status = order.get("refund_status") or ""
-        if refunded_returns and refund_total > 0 and refund_status not in ("已退款", "部分退款"):
+        if refund_total > 0 and refund_status not in ("已退款", "部分退款"):
             chk("退款状态与退货单一致", False,
                 f"存在已完成退款退货 {refund_total:.2f} {currency}，但订单 refund_status=「{refund_status or '空'}」", "medium")
         else:
@@ -738,14 +1032,16 @@ class FinanceService:
                 f"订单 refund_status=「{refund_status or '空'}」，已完成退款退货合计 {refund_total:.2f} {currency}")
 
         historical_fx = None
+        fx_lookup_error = None
         try:
-            hist_rows = ds.load_exchange_history_sample(100)
-            rows_x = hist_rows.get("items") if isinstance(hist_rows, dict) else hist_rows
-            historical_fx = next((x for x in (rows_x or []) if str(x.get("order_sn") or "") == order_sn), None)
-        except ERPError:
-            historical_fx = None
+            historical_fx = ds.find_exchange_history_for_order(order_sn=order_sn, order_id=order.get("id"))
+        except ERPError as exc:
+            fx_lookup_error = exc.message
         warnings = []
-        if historical_fx is not None and not historical_fx.get("rate"):
+        if historical_fx is None:
+            warnings.append(f"未查询到订单 {order_sn} 的历史汇率记录（按单保存汇率缺失），不做汇率折算、不使用当前汇率替代"
+                            + (f"；查询失败：{fx_lookup_error[:80]}" if fx_lookup_error else ""))
+        elif not historical_fx.get("rate"):
             warnings.append(f"历史订单 {order_sn} 保存汇率缺失（evidence_status={historical_fx.get('evidence_status')}），不做汇率折算、不使用当前汇率替代")
 
         inv_info = [{"invoice_no": i.get("invoice_no"), "amount": _money(i.get("amount")), "status": i.get("status"),
@@ -753,10 +1049,10 @@ class FinanceService:
         if not invoices:
             checks.append({"name": "商业发票", "passed": True, "detail": "该订单未关联商业发票（发票为历史批次数据，不影响订单/应收核对）"})
 
-        status_key = "anomaly" if anomalies else "consistent"
+        status_key = "anomaly" if anomalies else ("pending_review" if pending_review else "consistent")
         result = {
             "order_no": order_sn, "kind": "sales", "status_key": status_key,
-            "status_label": "存在差异" if anomalies else "核对一致",
+            "status_label": "存在差异" if anomalies else ("待核实" if pending_review else "核对一致"),
             "order": {"order_sn": order_sn, "id": order.get("id"), "status_text": order.get("status_text"),
                       "fulfillment_status": order.get("fulfillment_status"), "payment_status": order.get("payment_status"),
                       "refund_status": refund_status, "currency": currency, "amount": _money(amount),
@@ -765,14 +1061,18 @@ class FinanceService:
                       "items": [{"sku": i.get("sku"), "quantity": i.get("quantity"), "unit_price": _money(i.get("unit_price")),
                                  "product_id": i.get("product_id")} for i in item_list]},
             "ar": ar_info,
-            "returns": [{"return_no": r.get("return_no"), "state": r.get("state"), "refund_amount": _money(r.get("refund_amount")),
+            "returns": [{"return_no": r.get("return_no"), "state": r.get("state"), "refund_amount": _money_opt(r.get("refund_amount")),
                          "currency": r.get("currency"), "reason": r.get("reason"), "created_at": r.get("created_at"),
-                         "refunded_at": r.get("refunded_at"), "received_at": r.get("received_at")} for r in returns],
+                         "refunded_at": r.get("refunded_at"), "received_at": r.get("received_at"),
+                         "refund_view": r.get("refund_view")} for r in returns],
+            "refund_actual": refund_actual_rows,
+            "refund_total_actual": _money(refund_total),
             "invoices": inv_info, "checks": checks, "anomalies": anomalies,
+            "pending_review": pending_review,
             "historical_fx": historical_fx,
             "summary_text": (f"订单 {order_sn}（{order.get('status_text')}，{amount:.2f} {currency}）与应收、退货三方核对："
-                             f"{'发现 ' + str(len(anomalies)) + ' 项差异' if anomalies else '一致'}；"
-                             f"已完成退款退货 {refund_total:.2f} {currency}，应收冲减 {(_money(ar.get('reversed_amount')) if ar else 0):.2f}。"),
+                             f"{'发现 ' + str(len(anomalies)) + ' 项差异' if anomalies else ('待核实 ' + str(len(pending_review)) + ' 项' if pending_review else '一致')}；"
+                             f"已完成退款退货(actual) {refund_total:.2f} {currency}，应收冲减 {(_money_opt(ar.get('reversed_amount')) if ar else 0) if ar else 0}。"),
             "suggestion": "存在差异时请按应收账款明细与退货单人工复核；如需调账，由财务在 ERP 中按流程处理。" if anomalies else "无需处理。",
         }
         return AgentResult(

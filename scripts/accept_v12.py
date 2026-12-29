@@ -266,13 +266,13 @@ def run() -> list[dict]:
     multi = fin.run("multi_sku_margin", {"items": [{"sku": "A", "net_sales": 100, "contribution_profit": 10},
                                                    {"sku": "B", "net_sales": 1000, "contribution_profit": 900}]})
     check("ACC-030", "利润与对账", "多 SKU 合计", lambda: (multi.data["contribution_rate"] == 82.73, "910÷1100=82.73%，不是 50%"))
-    orders = [{"order_no": "O-1", "transaction_type": "sale", "currency": "USD", "period": "2026-09", "expected_amount": 1000, "record_id": "ORD-1"}]
-    settles = [{"order_no": "O-1", "transaction_type": "sale", "currency": "USD", "period": "2026-09", "actual_amount": 950, "record_id": "STL-1"}]
+    orders = [{"order_no": "O-1", "transaction_type": "sale", "currency": "USD", "period": "2026-09", "expected_amount": 1000, "record_id": "ORD-1", "sign_semantics": "收"}]
+    settles = [{"order_no": "O-1", "transaction_type": "sale", "currency": "USD", "period": "2026-09", "actual_amount": 950, "record_id": "STL-1", "sign_semantics": "收"}]
     recon = fin.run("match_reconcile", {"orders": orders, "settlements": settles})
     check("ACC-031", "利润与对账", "对账与差异表", lambda: (
         recon.data["diff_count"] == 1 and recon.data["diffs"][0]["source_record_id"] == "STL-1"
-        and recon.data["diffs"][0]["difference"] == -50.0 and "不认定平台收费错误" in recon.data["diffs"][0]["hypothesis"],
-        "可回溯差异表；缺费率只标差异"))
+        and recon.data["diffs"][0]["difference"] == 50.0 and "不认定平台收费错误" in recon.data["diffs"][0]["hypothesis"],
+        "可回溯差异表（差异=预期−实际）；缺费率只标差异"))
     sens = {x["factor"]: x for x in fin.run("sensitivity", {"base": {"contribution_profit": 300}, "delta": 50}).data["items"]}
     check("ACC-032", "利润与对账", "敏感性", lambda: (
         all(sens[k]["resulting_profit"] == 250.0 for k in ("refund", "ads", "cost"))

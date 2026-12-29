@@ -30,11 +30,11 @@
 
   const State = {
     route: 'overview', health: null, overview: null, _token: 0,
-    roles: null, identity: storedIdentity(), adminConfig: null, adminConfigError: null, maintenance: null, maintenanceError: null, maintTools: null,
+    roles: null, roleOptions: null, identity: storedIdentity(), adminConfig: null, adminConfigError: null, maintenance: null, maintenanceError: null, maintTools: null,
     chat: { sid: 'cs-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), messages: [], samples: null, loading: false, latest: null },
     supply: { tab: 'inventory', filter: 'all', expanded: null, data: null, planGroup: 'all', planPage: 1, planSize: 10, invPage: 1, invSize: 10, v12RunId: null },
     selection: { sid: 'sel-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), options: null, result: null, history: [], loading: false, expanded: {}, messages: [], parsed: null },
-    finance: { data: null, filter: 'all', attentionPage: 1, attentionPageSize: 10, checkResult: null, checkError: null, checkLoading: false, lastQuery: '', skuQuery: { params: {}, result: null, error: '', loading: false, page: 1, size: 10 } },
+    finance: { tab: 'caliber', lastBridge: null, calibers: null, lastDiffs: null, lastRecon: null },
     ads: { data: null, plan: null, budget: null, month: null, campaignPage: 1, campaignSize: 10 },
   };
 
@@ -95,6 +95,14 @@
   ];
   const ROUTES = { overview: '运营总览', 'customer-service': '客服退货合规', 'supply-chain': '供应链计划', selection: '选品调研', finance: '利润与对账', advertising: '广告与经营', roles: '用户与角色' };
 
+  function isAdmin() {
+    return ((State.identity && State.identity.role) || 'admin') === 'admin';
+  }
+  function canViewRoles() {
+    const role = (State.identity && State.identity.role) || 'admin';
+    return role === 'admin' || role === 'maintainer';
+  }
+
   function renderSidebar() {
     const k = (State.overview && State.overview.kpis) || {};
     const erpOk = State.health ? !!(State.health.erp && State.health.erp.ok) : null;
@@ -102,34 +110,47 @@
       supply: k.urgent_replenishment ? `<span class="nav-badge">${k.urgent_replenishment}</span>` : '',
       finance: k.finance_attention ? `<span class="nav-badge">${k.finance_attention}</span>` : '',
     };
+    // 「用户与角色」仅管理员与维护人员可见
+    const nav = NAV.map((sec) => ({ ...sec, items: sec.items.filter((it) => it.route !== 'roles' || canViewRoles()) })).filter((sec) => sec.items.length);
     $('#sidebar').innerHTML = `
       <div class="brand"><div class="brand-logo">${icon('spark', 23)}</div>
         <div class="brand-text"><div class="brand-name">电商智能运营中枢</div></div></div>
-      ${NAV.map((sec) => `<div class="nav-section">${sec.section}</div>${sec.items.map((it) => {
+      ${nav.map((sec) => `<div class="nav-section">${sec.section}</div>${sec.items.map((it) => {
         const bd = it.tag ? `<span class="nav-badge ghost">${it.tag}</span>` : (it.badge ? badges[it.badge] : '');
         return `<button class="nav-item ${State.route === it.route ? 'active' : ''}" data-route="${it.route}" title="${it.label}">${icon(it.icon, 19)}<span class="nav-label">${it.label}</span>${bd}</button>`;
       }).join('')}`).join('')}
       <div class="sidebar-foot"><div class="llm-card">
-        <div class="llm-row"><span class="dot ${erpOk === false ? 'off' : ''}"></span>${erpOk === false ? '业务数据暂不可用' : '业务数据 · 只读'}</div>
+        <div class="llm-row"><span class="dot ${erpOk === false ? 'off' : ''}"></span>${erpOk === false ? '业务数据暂不可用' : '业务数据已连接'}</div>
       </div></div>`;
     $$('#sidebar .nav-item').forEach((b) => b.addEventListener('click', () => go(b.dataset.route)));
   }
 
+  function roleList() {
+    if (State.roles && State.roles.roles && State.roles.roles.length) return State.roles.roles;
+    if (State.roleOptions && State.roleOptions.roles && State.roleOptions.roles.length) return State.roleOptions.roles;
+    return [{ key: 'admin', label: '管理员' }];
+  }
+
   function roleMeta() {
     const key = (State.identity && State.identity.role) || 'admin';
-    const list = (State.roles && State.roles.roles) || [];
-    return list.find((r) => r.key === key) || { key, label: key === 'admin' ? '管理员' : key, module: '—', description: '', needs: '', permissions: [] };
+    return roleList().find((r) => r.key === key) || { key, label: key === 'admin' ? '管理员' : key, module: '—', description: '', needs: '', permissions: [] };
   }
   function approverIdentities() {
-    return (State.roles && State.roles.approver_identities) || { purchasing_manager: { label: '采购经理' }, finance_approver: { label: '财务' }, lead: { label: '负责人' } };
+    return (State.roles && State.roles.approver_identities) || (State.roleOptions && State.roleOptions.approver_identities) || { purchasing_manager: { label: '采购经理' }, finance_approver: { label: '财务' }, lead: { label: '负责人' } };
   }
   function normalizeIdentity() {
-    if (!State.roles) return;
-    const keys = (State.roles.roles || []).map((r) => r.key);
-    if (!keys.includes(State.identity.role)) State.identity.role = State.roles.default_role || 'admin';
+    if (!State.roleOptions && !State.roles) return;
+    const keys = roleList().map((r) => r.key);
+    if (!keys.includes(State.identity.role)) State.identity.role = (State.roleOptions && State.roleOptions.default_role) || (State.roles && State.roles.default_role) || 'admin';
     const akeys = Object.keys(approverIdentities());
     if (!State.identity.approver_identity || !akeys.includes(State.identity.approver_identity)) State.identity.approver_identity = 'purchasing_manager';
     saveIdentity(State.identity.role, State.identity.approver_identity);
+  }
+
+  function renderRolesForbidden() {
+    const v = $('#view');
+    v.innerHTML = `<div class="card"><div class="error-block">${icon('shield', 30)}<div><b>无权限访问</b><br>「用户与角色」仅管理员与维护人员可查看；当前角色：${esc(roleMeta().label)}。请在顶部切换到「管理员」或「维护人员」后再访问。</div><button class="btn btn-ghost btn-sm" data-go="overview">${icon('refresh', 14)}返回总览</button></div></div>`;
+    v.onclick = (e) => { const g = e.target.closest('[data-go]'); if (g) go(g.dataset.go); };
   }
 
   function renderTopbar() {
@@ -139,7 +160,7 @@
     const latest = (State.overview && State.overview.dashboard_period) || null;
     const role = (State.identity && State.identity.role) || 'admin';
     const meta = roleMeta();
-    const roles = (State.roles && State.roles.roles) || [{ key: 'admin', label: '管理员' }];
+    const roles = roleList();
     const aIds = approverIdentities();
     const aSel = State.identity.approver_identity || 'purchasing_manager';
     $('#topbar').innerHTML = `
@@ -165,7 +186,10 @@
       if (State.identity.role === 'approver') State.identity.approver_identity = State.identity.approver_identity || 'purchasing_manager';
       normalizeIdentity(); renderTopbar(); renderSidebar();
       toast(`已切换角色：${roleMeta().label}（后续请求按新角色校验）`, 'success');
-      if (State.route === 'roles' && window.Pages.roles) window.Pages.roles();
+      if (State.route === 'roles') {
+        if (canViewRoles()) { if (window.Pages.roles) window.Pages.roles(); }
+        else { State.roles = null; renderRolesForbidden(); }
+      }
     });
     const apSel = $('#approver-select');
     if (apSel) apSel.addEventListener('change', () => {
@@ -173,12 +197,12 @@
       saveIdentity(State.identity.role, apSel.value);
       renderTopbar();
       toast(`审批人身份：${(approverIdentities()[apSel.value] || {}).label || apSel.value}`, 'success');
-      if (State.route === 'roles' && window.Pages.roles) window.Pages.roles();
+      if (State.route === 'roles' && canViewRoles() && window.Pages.roles) window.Pages.roles();
     });
     const btn = $('#btn-refresh'); if (btn) btn.addEventListener('click', () => refreshRoute(true));
     const sync = $('#btn-sync');
     if (sync) sync.addEventListener('click', () => {
-      openModal('重新同步数据', `<div class="notice info" style="margin-bottom:12px">${icon('info', 16)}<div>将重新从业务系统拉取最新数据（只读，不会修改任何业务数据），首次加载约需 20-60 秒。</div></div>
+      openModal('重新同步数据', `<div class="notice info" style="margin-bottom:12px">${icon('info', 16)}<div>将重新从业务系统拉取最新数据，首次加载约需 20-60 秒。</div></div>
         <div class="flex" style="justify-content:flex-end"><button class="btn btn-ghost" data-modal-close>取消</button><button class="btn btn-primary" id="sync-confirm">${icon('sync', 15)}确认同步</button></div>`);
       const c = $('#sync-confirm'); if (c) c.addEventListener('click', async () => { c.disabled = true; c.innerHTML = '<span class="spinner sm"></span>正在同步…'; try { const r = await api.post('/api/refresh', { scope: 'all' }); toast('已开始重新同步数据…', 'success'); closeModal(); State.overview = null; State.health = null; initHealth(); refreshRoute(false); } catch (e) { toast(e.message || '同步失败', 'error'); c.disabled = false; } });
     });
@@ -196,6 +220,7 @@
     const route = ROUTES[hash] ? hash : 'overview';
     State.route = route; document.body.dataset.route = route; renderSidebar(); renderTopbar(); window.scrollTo({ top: 0 });
     if (!State.overview) { refreshOverview(false).then(() => {}).catch((e) => { if (!State.health || State.health.erp == null) { /* ignore */ } }); }
+    if (route === 'roles' && !canViewRoles()) { $('#view').onclick = null; renderRolesForbidden(); return; }
     const fn = window.Pages[route];
     if (!fn) { $('#view').innerHTML = errorHTML('页面不存在'); return; }
     $('#view').onclick = null; $('#view').onchange = null;
@@ -206,7 +231,7 @@
     if (route === 'overview') State.overview = null;
     if (route === 'supply-chain') State.supply.data = null;
     if (route === 'selection') State.selection.options = null;
-    if (route === 'finance') State.finance.data = null;
+    if (route === 'finance') { State.finance.lastBridge = null; State.finance.lastDiffs = null; }
     if (route === 'advertising') { State.ads.data = null; State.ads.plan = null; State.ads.budget = null; State.ads.campaignPage = 1; }
     if (route !== 'customer-service') State.chat.latest = State.chat.latest;
     const fn = window.Pages[route]; if (fn) await fn();
@@ -369,7 +394,7 @@
           <div class="chat-head">
             <div class="chat-avatar">${icon('bot', 21)}</div>
             <div><div class="chat-title">平台智能客服 <span class="badge b-accent">六类场景</span><span class="badge b-neutral">多轮上下文</span></div>
-              <div class="chat-status" id="chat-status">在线 · 订单/退货/商品实时查询 ERP（只读）</div></div>
+              <div class="chat-status" id="chat-status">在线 · 订单/退货/商品实时查询 ERP</div></div>
             <div class="chat-head-actions">
               <button class="btn btn-ghost btn-sm" id="cs-new">${icon('plus', 14)}新对话</button>
             </div>
@@ -381,7 +406,7 @@
               <textarea id="chat-input" rows="1" placeholder="请输入您的问题，例如：订单 CS-DEMO-20261119-001 现在是什么状态？" maxlength="800"></textarea>
               <button class="chat-send" id="chat-send" title="发送（Enter）" aria-label="发送">${icon('send', 17)}</button>
             </div>
-            <div class="chat-hint"><span>Enter 发送 · Shift + Enter 换行</span><span id="chat-mode-hint">数据来自真实业务系统（只读）</span></div>
+            <div class="chat-hint"><span>Enter 发送 · Shift + Enter 换行</span><span id="chat-mode-hint">数据来自真实业务系统</span></div>
           </div>
         </div>
         <div class="cs-side">
@@ -522,7 +547,7 @@
   }
   function renderChatInputState() {
     const btn = $('#chat-send'); if (btn) btn.disabled = State.chat.loading;
-    const st = $('#chat-status'); if (st) st.textContent = State.chat.loading ? '正在查询 ERP 并核对业务规则…' : `在线 · 已载入 ${(State.chat.samples || []).length} 条示例 · 订单/退货/商品实时查询 ERP（只读）`;
+    const st = $('#chat-status'); if (st) st.textContent = State.chat.loading ? '正在查询 ERP 并核对业务规则…' : `在线 · 已载入 ${(State.chat.samples || []).length} 条示例 · 订单/退货/商品实时查询 ERP`;
   }
   async function chatSend(text) {
     text = (text || '').trim(); if (!text || State.chat.loading) return;
@@ -538,7 +563,7 @@
   }
   function openRulesModal() {
     openModal('业务规则与数据来源', `
-      <div class="notice info" style="margin-bottom:12px">${icon('database', 16)}<div>客服 Agent 的订单、退货单、商品与库存信息全部来自真实业务数据（只读），不保存、不修改任何业务数据。</div></div>
+      <div class="notice info" style="margin-bottom:12px">${icon('database', 16)}<div>客服 Agent 的订单、退货单、商品与库存信息全部来自真实业务数据。</div></div>
       <div class="sample-cat">四条核心业务规则</div>
       <ul class="bullet-list">
         <li class="pos">${icon('check', 14)}<span><b>不编造原则：</b>不得编造订单状态、物流轨迹、商品参数、促销活动或时间；不得擅自承诺退款、赔偿、库存或送达时间。</span></li>
@@ -580,7 +605,7 @@
     if (!alive(tk)) return;
     const s = ov.summary, ps = plan.summary, ls = log.summary;
     view.innerHTML = `
-      ${pageHead('供应链计划 Agent', '基于真实库存、销量、在途与报价，按规则计算补货数量（遇到停止条件即停止）、筛选并评分供应商、生成采购草稿并进入审批；所有写操作只生成草稿与回执，不修改真实业务数据。', `<span class="badge b-warning">${icon('info', 12)}只读诊断 · 建议需人工确认</span>`)}
+      ${pageHead('供应链计划 Agent', '基于真实库存、销量、在途与报价，按规则计算补货数量（遇到停止条件即停止）、筛选并评分供应商、生成采购草稿并进入审批。', `<span class="badge b-warning">${icon('info', 12)}建议需人工确认</span>`)}
       <div class="kpi-grid" style="grid-template-columns:repeat(5,minmax(0,1fr))">
         ${kpiCard({ label: '库存数量 / 可用', value: num(s.total_qty), small: '件', iconName: 'box', tone: '', sub: `可用 ${num(s.available)} · 锁定 ${num(s.reserved)} · 次品 ${num(s.defective)}` })}
         ${kpiCard({ label: '断货风险 SKU', value: num(s.risk_count), small: '个', iconName: 'alert', tone: 't-danger', sub: `库存偏低 ${s.health_counts.low} · 健康 ${s.health_counts.healthy} · 无销量数据 ${s.health_counts.nodata}` })}
@@ -597,7 +622,7 @@
         <div id="sc-content"></div>
       </div>
       <div class="card mt-16" id="sc-pending-card">
-        <div class="card-head"><div><div class="card-title">${icon('shield', 16)}待审批采购单</div><div class="card-sub">端到端运行生成、等待审批的采购草稿：审批人（采购经理 / 财务 / 负责人）可在此直接批准或驳回；平台只记录回执，不改真实业务数据</div></div></div>
+        <div class="card-head"><div><div class="card-title">${icon('shield', 16)}待审批采购单</div><div class="card-sub">端到端运行生成、等待审批的采购草稿：审批人（采购经理 / 财务 / 负责人）可在此直接批准或驳回</div></div></div>
         <div class="card-body" id="sc-pending"><div class="tiny muted">加载中…</div></div>
       </div>
       <div class="card mt-16" id="sc-po-card">
@@ -605,7 +630,7 @@
         <div class="card-body" id="sc-po-list"><div class="tiny muted">加载中…</div></div>
       </div>
       <div class="card mt-16">
-        <div class="card-head"><div><div class="card-title">${icon('shield', 16)}补货计算与控制面</div><div class="card-sub">计算净缺口与建议量、停止条件、审批路由与供应商评分；只读，不创建真实采购单</div></div></div>
+        <div class="card-head"><div><div class="card-title">${icon('shield', 16)}补货计算与控制面</div><div class="card-sub">计算净缺口与建议量、停止条件、审批路由与供应商评分</div></div></div>
         <div class="card-body">
           <div class="flex flex-wrap" style="gap:8px">
             <input class="input" id="v12-sku" placeholder="SKU，如 SKT-BK-M" style="max-width:180px">
@@ -619,7 +644,7 @@
             <button class="btn btn-soft btn-sm" data-v12-resume>${icon('refresh', 14)}恢复运行</button>
             <button class="btn btn-ghost btn-sm" data-v12-policy>${icon('file', 14)}策略版本</button>
           </div>
-          <div class="tiny faint" style="margin-top:6px;line-height:1.7">流程：补货计算 → 供应商评分 → 采购草稿与审批单（待审批）→ 审批人批准后生成回执并跟踪到货（已完成）。审批请先切到「审批人」角色；不会修改真实业务数据。</div>
+          <div class="tiny faint" style="margin-top:6px;line-height:1.7">流程：补货计算 → 供应商评分 → 采购草稿与审批单（待审批）→ 审批人批准后生成回执并跟踪到货（已完成）。审批请先切到「审批人」角色。</div>
           <div id="v12-supply-result" class="mt-12"></div>
         </div>
       </div>
@@ -659,6 +684,8 @@
         queryAudit(); return;
       }
       if (e.target.closest('[data-v12-policy]')) { v12Supply('policy_versions'); return; }
+      const poDetailBtn = e.target.closest('[data-po-detail]');
+      if (poDetailBtn) { showPoDetail(poDetailBtn.dataset.poDetail); return; }
       const aprRun = e.target.closest('[data-v12-approve-run]');
       if (aprRun) { v12Supply('approve_order', aprRun.dataset.v12ApproveRun); return; }
       const rejRun = e.target.closest('[data-v12-reject-run]');
@@ -704,7 +731,7 @@
       }
       const stMap = { PENDING_APPROVAL: ['待审批', 'b-warning'], confirmed: ['已确认', 'b-info'], rejected: ['已驳回', 'b-neutral'], failed: ['失败', 'b-danger'], DENIED: ['已拒绝', 'b-danger'] };
       const apMap = { PENDING: '待审批', APPROVED: '已批准', EXECUTED: '已执行', REJECTED: '已驳回', DRAFT: '草稿' };
-      box.innerHTML = `<div class="table-wrap"><table class="tbl"><thead><tr><th>采购单号</th><th>回执号</th><th>SKU</th><th>供应商</th><th class="num">数量</th><th class="num">金额（¥）</th><th>状态</th><th>审批状态</th><th>创建日期</th></tr></thead><tbody>
+      box.innerHTML = `<div class="table-wrap"><table class="tbl"><thead><tr><th>采购单号</th><th>回执号</th><th>SKU</th><th>供应商</th><th class="num">数量</th><th class="num">金额（¥）</th><th>状态</th><th>审批状态</th><th>创建日期</th><th>操作</th></tr></thead><tbody>
         ${pos.map((x) => {
           const st = stMap[x.status] || [x.status || '—', 'b-neutral'];
           return `<tr>
@@ -717,10 +744,62 @@
             <td>${badge(st[0], st[1])}</td>
             <td class="tiny">${esc(apMap[x.approval_status] || x.approval_status || '—')}</td>
             <td class="tiny">${esc(String(x.created_at || '').slice(0, 10))}</td>
+            <td class="nowrap"><button class="btn btn-ghost btn-sm" data-po-detail="${esc(x.po_id || '')}">${icon('search', 13)}查看详情</button></td>
           </tr>`; }).join('')}
         </tbody></table></div>`;
     } catch (e) {
       box.innerHTML = `<div class="tiny" style="color:#c03430">加载采购单列表失败：${esc(e.message || String(e))}</div>`;
+    }
+  }
+
+  function poDetailHTML(d) {
+    const stMap = { PENDING_APPROVAL: ['待审批', 'b-warning'], confirmed: ['已确认', 'b-info'], rejected: ['已驳回', 'b-neutral'], failed: ['失败', 'b-danger'], DENIED: ['已拒绝', 'b-danger'] };
+    const apMap = { PENDING: '待审批', APPROVED: '已批准', EXECUTED: '已执行', REJECTED: '已驳回', DRAFT: '草稿' };
+    const routeMap = { auto: '自动执行', approval: '人工审批', multi_approval: '多级审批', deny: '策略拒绝' };
+    const riskMap = { low: '低风险', medium: '中风险', high: '高风险' };
+    const st = stMap[d.status] || [d.status || '—', 'b-neutral'];
+    const ap = d.approval || {};
+    const rc = d.erp_receipt || {};
+    const arr = d.arrival || {};
+    const calc = d.calculation || {};
+    const sup = d.supplier || {};
+    const kv = (k, v) => `<div class="kv"><div class="k">${esc(k)}</div><div class="v">${v == null || v === '' ? '—' : v}</div></div>`;
+    const hist = (ap.history || []).map((h) => `<tr><td class="tiny">${esc(h.at || '—')}</td><td class="tiny">${esc(h.actor || 'system')}</td><td class="tiny">${esc(h.action || `${h.from || ''} → ${h.to || ''}`)}</td><td class="tiny">${esc(h.to || '—')}${Array.isArray(h.remaining_approvers) && h.remaining_approvers.length ? `（待：${esc(h.remaining_approvers.join('、'))}）` : ''}</td></tr>`).join('');
+    return `
+      <div class="flex wrap" style="gap:6px;margin-bottom:10px">${badge(st[0], st[1])}${badge(apMap[d.approval_status] || d.approval_status || '—', 'b-neutral')}${d.erp_po_no ? badge('回执 ' + d.erp_po_no, 'b-success') : badge('未生成回执', 'b-neutral')}</div>
+      <div class="kv-grid">
+        ${kv('采购单号', `<span style="font-family:Consolas,monospace">${esc(d.po_id || '—')}</span>`)}
+        ${kv('SKU', esc(d.sku_key || '—'))}
+        ${kv('供应商', `${esc(d.supplier_name || d.supplier_id || '—')}${d.supplier_id ? ` <small>${esc(d.supplier_id)}</small>` : ''}`)}
+        ${kv('数量 / 单价 / 总金额', `${num(d.qty)} × ${num(d.unit_price, 2)} = <b>${esc(d.currency || 'CNY')} ${num(d.total, 2)}</b>`)}
+        ${kv('审批路由 / 风险', `${esc(routeMap[d.approval_route] || d.approval_route || '—')} / ${esc(riskMap[d.risk_level] || d.risk_level || '—')}`)}
+        ${kv('审批单号', esc(d.approval_id || ap.approval_id || '—'))}
+        ${kv('审批链', esc((ap.required_approvers || []).join(' → ') || '—'))}
+        ${kv('已完成审批人', esc((ap.approved_by || []).join('、') || '—'))}
+        ${kv('运行 ID', esc(d.run_id || '—'))}
+        ${kv('幂等键', esc(d.idempotency_key || '—'))}
+        ${kv('创建日期', esc(d.created_at || '—'))}
+        ${kv('更新时间', esc(d.updated_at || '—'))}
+      </div>
+      <div class="sample-cat" style="margin-top:14px">${icon('shield', 12)} 审批流转</div>
+      ${hist ? `<div class="table-wrap"><table class="tbl"><thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>状态</th></tr></thead><tbody>${hist}</tbody></table></div>` : '<div class="tiny muted">暂无审批流转记录（待审批状态在提交前仅保留当前审批链）。</div>'}
+      <div class="sample-cat" style="margin-top:14px">${icon('database', 12)} ERP 回执</div>
+      ${rc.po_no ? `<div class="kv-grid">${kv('回执号', esc(rc.po_no))}${kv('回执状态', esc(rc.status || '—'))}${kv('幂等重放', rc.idempotent_replay ? '是' : '否')}${kv('说明', esc(rc.message || '—'))}</div>` : '<div class="tiny muted">尚未生成 ERP 回执（需审批通过后写入）。</div>'}
+      <div class="sample-cat" style="margin-top:14px">${icon('supply', 12)} 到货跟踪</div>
+      ${arr.eta ? `<div class="kv-grid">${kv('预计到货（ETA）', esc(arr.eta))}${kv('状态', esc(arr.status === 'arrived' ? '已到货' : '运输途中'))}${kv('交期（天）', esc(arr.lead_days != null ? arr.lead_days : '—'))}${kv('观察日', esc(arr.as_of || '—'))}</div>` : '<div class="tiny muted">暂无到货跟踪信息。</div>'}
+      ${calc.suggested_qty != null ? `<div class="sample-cat" style="margin-top:14px">${icon('spark', 12)} 补货计算依据</div><div class="kv-grid">${kv('日均销量', esc(calc.daily_sales))}${kv('目标库存', esc(calc.target_stock))}${kv('净缺口', esc(calc.net_gap))}${kv('建议补货量', esc(calc.suggested_qty))}${kv('有效在途', esc(calc.effective_in_transit))}${kv('采购货值', `¥${num(calc.cargo_value_cny, 2)}`)}</div>` : ''}
+      ${Array.isArray(sup.reasons) && sup.reasons.length ? `<div class="sample-cat" style="margin-top:14px">${icon('layers', 12)} 供应商推荐理由</div><ul class="tiny" style="margin:0;padding-left:18px;line-height:1.8">${sup.reasons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+      <details style="margin-top:14px"><summary class="tiny muted" style="cursor:pointer">查看原始数据</summary><pre class="tiny" style="white-space:pre-wrap;word-break:break-all;background:#f6f8fc;padding:10px;border-radius:10px;margin-top:8px">${esc(JSON.stringify(d, null, 2))}</pre></details>`;
+  }
+
+  async function showPoDetail(poId) {
+    if (!poId) return;
+    openModal('采购单详情', `<div class="loading-block" style="padding:16px"><div class="spinner sm"></div><span>加载中…</span></div>`);
+    try {
+      const r = await callAgent('supply_chain', 'purchase_order_detail', { po_id: poId });
+      openModal(`采购单详情 · ${esc(r.data.po_id || poId)}`, poDetailHTML(r.data || {}));
+    } catch (e) {
+      openModal('采购单详情', errorHTML(e.message || String(e)));
     }
   }
 
@@ -846,7 +925,7 @@
         ${factsHTML}
       </div>
       ${src.length ? `<div class="v12-note">${icon('database', 13)}<span>${src.join('；')}</span></div>` : ''}
-      <div class="v12-note">${icon('shield', 13)}<span>本结果为诊断与建议，不会创建真实采购单或修改 ERP；实际采购须人工确认。</span></div>
+      <div class="v12-note">${icon('shield', 13)}<span>本结果为诊断与建议，实际采购须人工确认。</span></div>
 
     </div>`;
   }
@@ -981,7 +1060,7 @@
         <div class="v12-drows">
           ${v12Drow('PO 号', rcpt.po_no ? `<span class="v12-mono">${esc(rcpt.po_no)}</span>` : '—')}
           ${v12Drow('回执状态', esc(rcpt.status || (status === 'PENDING_APPROVAL' ? '待审批通过后写入' : '—')))}
-          ${v12Drow('写入方式', rcpt.stub ? '回执（不写真实业务数据）' : (rcpt.po_no ? '—' : (status === 'PENDING_APPROVAL' ? '审批通过后生成' : '未写入')))}
+          ${v12Drow('写入方式', rcpt.stub ? '回执' : (rcpt.po_no ? '—' : (status === 'PENDING_APPROVAL' ? '审批通过后生成' : '未写入')))}
           ${v12Drow('重复请求', rcpt.idempotent_replay ? '同一请求返回同一回执' : (rcpt.po_no ? '首次写入' : '—'))}
           ${v12Drow('回执说明', esc(rcpt.message || (status === 'PENDING_APPROVAL' ? '等待审批人批准后生成回执' : '—')), { block: true })}
         </div>
@@ -999,7 +1078,7 @@
     </div>` : '';
 
     const notes = [];
-    if (status === 'PENDING_APPROVAL') notes.push('下一步：切到「审批人」角色（采购经理 / 财务 / 负责人），在页面顶部「待审批采购单」列表点「批准 / 驳回」；平台不自动审批、不改真实 ERP。');
+    if (status === 'PENDING_APPROVAL') notes.push('下一步：切到「审批人」角色（采购经理 / 财务 / 负责人），在页面顶部「待审批采购单」列表点「批准 / 驳回」。');
     const stopCode = d.stop_reason || repl.stop_reason || sup.stop_reason;
     const stopLabel = repl.stop_label || sup.stop_label || '';
     if (status === 'STOPPED') notes.push(`停止原因：${stopLabel || stopCode || '遇阻即停'}${stopCode ? `（${stopCode}）` : ''}；按业务规则遇阻即停，不擅自减量。`);
@@ -1197,7 +1276,7 @@
       <td class="num">${p.estimated_cost > 0 ? yuan(p.estimated_cost) : '—'}</td>
       <td class="plan-advice-cell"><div class="tiny muted" style="line-height:1.6">${esc(p.advice)}</div></td></tr>`).join('');
     return `<div class="card-body" style="padding-top:14px">
-      ${notice(`补货建议：共 ${s.total} 条，以下均为诊断与建议，<b>不会创建采购单或修改任何业务数据</b>，需采购/运营人工确认。`, 'info', 'info')}
+      ${notice(`补货建议：共 ${s.total} 条，以下均为诊断与建议，需采购/运营人工确认。`, 'info', 'info')}
       ${s.moq_mismatch > 0 || s.stockout_overdue > 0 ? notice(`发现 <b>${s.moq_mismatch}</b> 条 ERP 建议量不是 MOQ 整数倍、<b>${s.stockout_overdue}</b> 条预计断货日已早于今天，建议优先复核。`, 'warn', 'alert') : ''}
       <div class="stat-strip" style="grid-template-columns:repeat(6,minmax(0,1fr));margin:14px 0">
         <div class="stat"><div class="k">紧急 / 关注</div><div class="v" style="color:#c03430">${s.by_group.urgent} <small>/ ${s.by_group.watch} 条</small></div><div class="s">ERP 紧急度分组（含 P1 等高优先）</div></div>
@@ -1230,7 +1309,7 @@
     const shipRows = log.overdue_shipments.map((x) => `<tr><td class="strong" style="font-family:Consolas,monospace;font-size:11.8px">${esc(x.shipment_id)}</td><td>${esc(x.shipment_name || '—')}</td><td>${esc(x.warehouse_name)} → ${esc(x.destination)}</td><td>${esc(x.carrier || '—')}</td><td>${badge(x.status_text || '—', 'b-warning')}</td><td class="nowrap">${esc(x.expected_arrival_date || '—')}</td><td class="num"><span class="diff-pos">${x.overdue_days} 天</span></td></tr>`).join('');
     const transferRows = log.transfers.map((t) => `<tr><td class="strong" style="font-family:Consolas,monospace;font-size:11.8px">${esc(t.order_sn)}</td><td>${esc(t.warehouse_name)} → ${esc(t.destination_name)}</td><td class="num">${num(t.quantity)}</td><td class="num">${num(t.in_transit_quantity)}</td><td>${badge(t.state || '—', 'b-warning')}</td><td class="nowrap">${esc(String(t.created_at || '').slice(0, 16))}</td></tr>`).join('');
     return `<div class="card-body" style="padding-top:14px">
-      ${notice(`口径：货件 <b>ETA 已超期</b> = 状态非「已接收/已签收/部分签收/已取消」且预计到达日早于系统当前日期；采购单 <b>计划到货日已过</b> = 状态「待到货」且 planned_arrival 早于今天。以下为协同建议，不自动催货、不改期、不创建采购单。`, 'info', 'supply')}
+      ${notice(`口径：货件 <b>ETA 已超期</b> = 状态非「已接收/已签收/部分签收/已取消」且预计到达日早于系统当前日期；采购单 <b>计划到货日已过</b> = 状态「待到货」且 planned_arrival 早于今天。以下为协同建议。`, 'info', 'supply')}
       <div class="stat-strip" style="grid-template-columns:repeat(6,minmax(0,1fr));margin:14px 0">
         <div class="stat"><div class="k">货件总数</div><div class="v">${num(s.shipment_total)} <small>个</small></div><div class="s">待配货/待发货 ${s.pending_shipments} · 运输中 ${s.in_transit_shipments}</div></div>
         <div class="stat"><div class="k">ETA 已超期货件</div><div class="v" style="color:${s.overdue_eta_count ? '#c03430' : '#0e1a2b'}">${s.overdue_eta_count} <small>个</small></div><div class="s">有 ETA 的货件 ${s.eta_known} 个</div></div>
@@ -1261,7 +1340,7 @@
 
   // ------------------------------------------------------------------ boot
   async function init() {
-    try { State.roles = await api.get('/api/roles'); } catch (e) { State.roles = null; }
+    try { State.roleOptions = await api.get('/api/role-options'); } catch (e) { State.roleOptions = null; }
     normalizeIdentity();
     try { State.health = await api.get('/api/health'); } catch (e) { State.health = null; }
     renderSidebar(); renderTopbar();

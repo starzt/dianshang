@@ -28,7 +28,7 @@
 
 ## 2. 动作权限映射（61 个 Agent 动作）
 
-完整矩阵可通过 `GET /api/roles` 获取（`actions[].roles` 为允许角色列表），前端「用户与角色」页展示并可按 Agent 展开。摘要：
+完整矩阵仅管理员与维护人员可通过 `GET /api/roles` 获取（`actions[].roles` 为允许角色列表），前端「用户与角色」页仅管理员与维护人员可见并可按 Agent 展开；其他角色只能通过公开精简接口 `GET /api/role-options` 获取角色切换器所需的角色名称列表。摘要：
 
 | Agent | 只读动作（所有角色） | 授权动作（角色） |
 |---|---|---|
@@ -44,7 +44,8 @@
 
 | 方法与路径 | 所需角色 | 说明 |
 |---|---|---|
-| `GET /api/roles` | 公开 | 角色目录、权限标签、动作矩阵、用户关系流程、审批子身份 |
+| `GET /api/roles` | 管理员 / 维护人员 | 角色目录、权限标签、动作矩阵、用户关系流程、审批子身份（「用户与角色」页数据） |
+| `GET /api/role-options` | 公开 | 精简角色选项（角色 key / 名称 / 模块、审批子身份、默认角色），仅供顶部角色切换器使用 |
 | `GET /api/admin/config` | 管理员 | 读取当前运行配置与 API Key 只读状态（`***`、来源、不可写） |
 | `POST /api/admin/config` | 管理员 | `{settings:{...}}` 白名单配置热更新并持久化 `data/runtime_config.json`；`api_key/secret/token` 字段会被 400 拒绝 |
 | `GET /api/maintenance/status` | 维护人员 / 管理员 | 版本、Agent/工具清单、缓存统计、LLM/爬虫状态、策略版本、运行配置快照 |

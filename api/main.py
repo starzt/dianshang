@@ -107,7 +107,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             if path == "/api/agents":
                 return self._json(200, agents_routes.agents_payload())
             if path == "/api/roles":
-                return self._json(200, roles_routes.catalog_payload())
+                role, approver = self._identity_headers()
+                return self._json(200, roles_routes.catalog_payload(role, approver))
+            if path == "/api/role-options":
+                return self._json(200, roles_routes.options_payload())
             if path == "/api/admin/config":
                 role, approver = self._identity_headers()
                 return self._json(200, admin_routes.config_payload(role, approver))

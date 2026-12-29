@@ -327,9 +327,37 @@ def refund_cost_reversal(refund_type: str = "", unit_cost: Any = None, quantity:
 MATCH_KEYS = ("order_no", "transaction_type", "currency", "period")
 
 
+def _norm_sign(v: Any) -> str | None:
+    raw = str(v or "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("收", "收款", "receipt", "credit", "in", "income", "+", "add", "addition"):
+        return "收"
+    if raw in ("扣", "扣款", "deduction", "debit", "out", "expense", "-", "sub", "subtract"):
+        return "扣"
+    return raw
+
+
+def _detail_key(r: dict[str, Any]) -> str | None:
+    for k in ("detail_key", "detail_id", "item_id", "line_id", "sub_order_no", "line_no"):
+        v = r.get(k)
+        if v not in (None, ""):
+            return str(v)
+    return None
+
+
 def reconcile_matching(orders: list[dict[str, Any]], settlements: list[dict[str, Any]],
                        fee_rate_version: str | None = None) -> dict[str, Any]:
-    """FR-048~050 / 9.3.4~9.3.5：匹配键 + 行膨胀检查 + 可回溯差异表 + 排序。"""
+    """FR-048~050 / 9.3.4~9.3.5 / 03 映射文档：匹配键 + 行膨胀检查 + 符号语义/明细匹配 + 可回溯差异表 + 排序。
+
+    口径：
+    - 匹配键：订单号 + 交易类型 + 币种 + 周期；
+    - 核对前先确认金额符号语义（收/扣），缺失或不一致进入待核实，不做金额比较；
+    - 一单多行（一单多次结算/退款）必须先按明细键匹配；没有明细键时禁止按顺序强行配对/直接相减；
+    - 差异 = 预期 − 实际（正 = 应收少记，负 = 应收多记）；
+    - 缺适用费率版本时只标记差异，不认定平台收费错误；
+    - 零差异且符号语义已核对为 category=confirmed（对平）。
+    """
     def key_of(r: dict[str, Any]) -> tuple:
         return tuple(str(r.get(k) or "") for k in MATCH_KEYS)
 
@@ -341,69 +369,633 @@ def reconcile_matching(orders: list[dict[str, Any]], settlements: list[dict[str,
         o_by_key.setdefault(key_of(o), []).append(o)
     all_keys = set(o_by_key) | set(s_by_key)
     diffs: list[dict[str, Any]] = []
+    confirmed_pairs: list[dict[str, Any]] = []
     expanded: list[dict[str, Any]] = []
-    unmatched: list[dict[str, Any]] = []
+    unmatched_expected: list[dict[str, Any]] = []
+    unmatched_actual: list[dict[str, Any]] = []
+    pending_review: list[dict[str, Any]] = []
+    matched_pairs = 0
+
+    def unmatched_entry(k: tuple, row: dict[str, Any], side: str) -> dict[str, Any]:
+        return {
+            "match_key": " | ".join(k), "side": side,
+            "record_id": row.get("record_id") or row.get("order_no"),
+            "order_no": row.get("order_no"),
+            "transaction_type": k[1], "currency": k[2], "period": k[3],
+            "expected_amount": fmt(D(row.get("expected_amount"))) if side == "unmatched_expected" else None,
+            "actual_amount": fmt(D(row.get("actual_amount"))) if side == "unmatched_actual" else None,
+            "reason": ("有预期无结算：订单存在预期但结算明细中无对应记录"
+                       if side == "unmatched_expected" else "有结算无预期：结算明细存在但订单侧无对应预期"),
+            "category": "unmatched",
+        }
+
     for k in sorted(all_keys):
-        os_, ss = o_by_key.get(k, []), s_by_key.get(k, [])
-        os_ = sorted(os_, key=lambda x: str(x.get("record_id") or x.get("order_no") or ""))
-        ss = sorted(ss, key=lambda x: str(x.get("record_id") or x.get("order_no") or ""))
-        if len(os_) > 1 or len(ss) > 1:
-            expanded.append({"match_key": " | ".join(k), "order_rows": len(os_), "settlement_rows": len(ss),
-                             "note": "一单多次结算/多次退款，禁止一对多直接相减，先按明细匹配"})
-        if not os_ or not ss:
-            unmatched.append({"match_key": " | ".join(k), "side": "settlement" if not os_ else "order"})
+        os_, ss = list(o_by_key.get(k, [])), list(s_by_key.get(k, []))
+        os_ = sorted(os_, key=lambda x: str(x.get("record_id") or x.get("detail_key") or ""))
+        ss = sorted(ss, key=lambda x: str(x.get("record_id") or x.get("detail_key") or ""))
+        key_text = " | ".join(k)
+        has_expansion = len(os_) > 1 or len(ss) > 1
+        if has_expansion:
+            expanded.append({
+                "match_key": key_text, "order_rows": len(os_), "settlement_rows": len(ss),
+                "row_expansion_flag": True,
+                "orders": [{"record_id": o.get("record_id"), "detail_key": _detail_key(o),
+                            "expected_amount": o.get("expected_amount")} for o in os_],
+                "settlements": [{"record_id": s.get("record_id"), "detail_key": _detail_key(s),
+                                 "actual_amount": s.get("actual_amount")} for s in ss],
+                "note": "一单多次结算/多次退款，禁止一对多直接相减；需先按明细键匹配，再比较预期与实际",
+            })
+        if not os_:
+            for s in ss:
+                unmatched_actual.append(unmatched_entry(k, s, "unmatched_actual"))
             continue
-        # 明细逐笔配对（同键内按记录号排序），只对双方都存在的记录逐笔比较，
-        # 多出的行记入 unmatched/row_expansion，不把缺失一侧按 0 造出虚假差异
-        pair_n = min(len(os_), len(ss))
-        for idx in range(pair_n):
-            o, s = os_[idx], ss[idx]
-            o_sign = str(o.get("sign_semantics") or "").strip()
-            s_sign = str(s.get("sign_semantics") or "").strip()
-            sign_mismatch = bool(o_sign and s_sign and o_sign != s_sign)
-            sign_ok = bool(o_sign and s_sign and o_sign == s_sign)
-            if sign_mismatch:
-                unmatched.append({"match_key": " | ".join(k), "side": "sign_semantics_mismatch",
-                                  "reason": f"订单符号语义与结算不一致：{o_sign} vs {s_sign}"})
+        if not ss:
+            for o in os_:
+                unmatched_expected.append(unmatched_entry(k, o, "unmatched_expected"))
+            continue
+        # 先确定逐笔配对：单行-单行直接成对；多行必须按明细键匹配
+        pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        if len(os_) == 1 and len(ss) == 1:
+            pairs = [(os_[0], ss[0])]
+        else:
+            o_keys = [_detail_key(o) for o in os_]
+            s_keys = [_detail_key(s) for s in ss]
+            if any(o_keys) or any(s_keys):
+                s_map: dict[str, dict[str, Any]] = {}
+                for s, dk in zip(ss, s_keys):
+                    if dk is not None:
+                        s_map.setdefault(dk, s)
+                used_s: set[int] = set()
+                for o, dk in zip(os_, o_keys):
+                    if dk is None:
+                        pending_review.append({
+                            "match_key": key_text, "order_no": o.get("order_no"),
+                            "record_id": o.get("record_id"), "category": "待核实",
+                            "reason": "同一匹配键存在多行且该订单行缺少明细匹配键（detail_key），无法逐笔匹配",
+                        })
+                        continue
+                    s = s_map.get(dk)
+                    if s is not None and id(s) not in used_s:
+                        pairs.append((o, s))
+                        used_s.add(id(s))
+                    else:
+                        unmatched_expected.append(unmatched_entry(k, o, "unmatched_expected"))
+                for s in ss:
+                    if id(s) not in used_s:
+                        dk = _detail_key(s)
+                        if dk is None:
+                            pending_review.append({
+                                "match_key": key_text, "order_no": s.get("order_no"),
+                                "record_id": s.get("record_id"), "category": "待核实",
+                                "reason": "同一匹配键存在多行且该结算行缺少明细匹配键（detail_key），无法逐笔匹配",
+                            })
+                        elif dk not in {_detail_key(o) for o in os_}:
+                            unmatched_actual.append(unmatched_entry(k, s, "unmatched_actual"))
+            else:
+                # 多行但无明细键：不强行配对/相减，全部转待核实
+                pending_review.append({
+                    "match_key": key_text, "category": "待核实",
+                    "reason": (f"匹配键对应订单 {len(os_)} 行 / 结算 {len(ss)} 行（行膨胀），"
+                               "缺少明细匹配键 detail_key，禁止按顺序强行配对或一对多直接相减"),
+                    "row_expansion_flag": True,
+                })
                 continue
-            if not o_sign or not s_sign:
-                # 仅一侧提供或两侧都缺失时不能判定符号语义已校验；保留差异但明确标记未校验
-                sign_ok = False
-            expected, actual = D(o.get("expected_amount")), D(s.get("actual_amount"))
-            difference = actual - expected
-            if difference == 0:
-                continue
-            diffs.append({
+        for o, s in pairs:
+            o_sign = _norm_sign(o.get("sign_semantics"))
+            s_sign = _norm_sign(s.get("sign_semantics"))
+            base_ref = {
+                "match_key": key_text, "order_no": o.get("order_no") or s.get("order_no"),
                 "source_order_no": o.get("order_no") or s.get("order_no"),
                 "source_record_id": s.get("record_id") or o.get("record_id") or o.get("order_no"),
                 "transaction_type": k[1], "currency": k[2], "period": k[3],
+                "expected": fmt(D(o.get("expected_amount"))), "actual": fmt(D(s.get("actual_amount"))),
+                "unit": k[2], "category": "待核实",
+            }
+            if not o_sign or not s_sign:
+                pending_review.append({**base_ref, "reason": "金额符号语义缺失，无法确认收/扣，不能进入金额比较"})
+                continue
+            if o_sign != s_sign:
+                pending_review.append({**base_ref, "sign_semantics": f"{o_sign} vs {s_sign}",
+                                       "reason": f"订单符号语义（{o_sign}）与结算（{s_sign}）不一致，需先确认收/扣"})
+                continue
+            exp_raw = parse_decimal(o.get("expected_amount"))
+            act_raw = parse_decimal(s.get("actual_amount"))
+            if exp_raw is None or act_raw is None:
+                pending_review.append({**base_ref, "reason": "预期/实际金额缺失或非法，不能比较"})
+                continue
+            expected, actual = exp_raw, act_raw
+            difference = expected - actual  # 预期 − 实际（03 文档口径）
+            matched_pairs += 1
+            sign_ok = True
+            if difference == 0:
+                confirmed_pairs.append({
+                    "source_order_no": base_ref["source_order_no"],
+                    "source_record_id": base_ref["source_record_id"],
+                    "transaction_type": k[1], "currency": k[2], "period": k[3],
+                    "expected": fmt(expected), "actual": fmt(actual), "difference": 0.0,
+                    "unit": k[2], "category": "confirmed",
+                    "sign_semantics": s_sign, "sign_semantics_validated": True,
+                    "fee_rate_version": fee_rate_version or "缺失",
+                    "row_expansion_flag": has_expansion,
+                })
+                continue
+            has_confirmed_cause = bool(o.get("confirmed_cause")) and bool(fee_rate_version)
+            category = "confirmed" if has_confirmed_cause else "hypothesis"
+            if not fee_rate_version:
+                hypothesis = "适用费率版本缺失，仅标记差异，不认定平台收费错误"
+            elif not has_confirmed_cause:
+                hypothesis = "待财务结合费率版本与规格核验"
+            else:
+                hypothesis = "财务已结合费率版本确认差异原因"
+            diffs.append({
+                "source_order_no": base_ref["source_order_no"],
+                "source_record_id": base_ref["source_record_id"],
+                "transaction_type": k[1], "currency": k[2], "period": k[3],
                 "expected": fmt(expected), "actual": fmt(actual), "difference": fmt(difference),
                 "unit": k[2], "fee_rate_version": fee_rate_version or "缺失",
-                "sign_semantics": s_sign or "缺失（需核对收/扣符号）",
-                "sign_semantics_validated": sign_ok,
+                "category": category,
+                "row_expansion_flag": has_expansion,
+                "sign_semantics": s_sign, "sign_semantics_validated": sign_ok,
                 "evidence_source": "order:" + str(o.get("record_id") or o.get("order_no")) + " / settlement:" + str(s.get("record_id") or s.get("order_no")),
-                "confirmed_cause": None if not fee_rate_version else o.get("confirmed_cause"),
-                "hypothesis": "适用费率版本缺失，仅标记差异，不认定平台收费错误" if not fee_rate_version else "待财务结合费率版本与规格核验",
+                "confirmed_cause": o.get("confirmed_cause") if has_confirmed_cause else None,
+                "hypothesis": hypothesis,
                 "next_evidence": ["补齐适用费率版本与商品尺寸重量", "核对跨期退款/仓储/调整明细", "保留原记录 ID 与查询参数"],
-                "impact_scale": fmt(abs(difference)), "actionability": 3 if fee_rate_version else 1,
-                "evidence_complete": bool(fee_rate_version and s.get("record_id")),
+                "impact_scale": fmt(abs(difference)),
+                "actionability": 3 if (fee_rate_version and (o.get("record_id") or o.get("order_no")) and (s.get("record_id") or s.get("order_no"))) else 1,
+                "evidence_complete": bool(fee_rate_version and o.get("record_id") and s.get("record_id")),
                 "resolution_deadline": s.get("deadline") or "月末回刷前",
             })
-        if len(os_) > len(ss):
-            for o in os_[pair_n:]:
-                unmatched.append({"match_key": " | ".join(k), "side": "order",
-                                  "record_id": o.get("record_id") or o.get("order_no")})
-        elif len(ss) > len(os_):
-            for s in ss[pair_n:]:
-                unmatched.append({"match_key": " | ".join(k), "side": "settlement",
-                                  "record_id": s.get("record_id") or s.get("order_no")})
-    # 先看金额影响，再看可行动性（FR-050）
     diffs.sort(key=lambda x: (-x["impact_scale"], -x["actionability"]))
-    matched_key_count = len({k for k in all_keys if o_by_key.get(k) and s_by_key.get(k)})
-    return {"status": "ok", "matched_keys": matched_key_count, "unmatched": unmatched,
-            "row_expansion": expanded, "diffs": diffs, "diff_count": len(diffs),
-            "note": "缺适用费率版本时只标差异，不认定平台收费错误；每条差异可回溯至原单号与原记录 ID"}
+    unmatched = unmatched_expected + unmatched_actual
+    matched_keys = len({k for k in all_keys if o_by_key.get(k) and s_by_key.get(k)})
+    return {
+        "status": "ok", "matched_keys": matched_keys, "matched_pairs": matched_pairs,
+        "confirmed_count": len(confirmed_pairs), "confirmed_pairs": confirmed_pairs,
+        "unmatched_expected": unmatched_expected, "unmatched_actual": unmatched_actual,
+        "unmatched": unmatched, "pending_review": pending_review,
+        "row_expansion": expanded, "diffs": diffs, "diff_count": len(diffs),
+        "sign_convention": "差异 = 预期 − 实际（正 = 应收少记，负 = 应收多记）",
+        "note": ("先核对金额符号语义（收/扣）并检查行膨胀/明细匹配，再比较预期与实际；"
+                 "缺适用费率版本时只标差异，不认定平台收费错误；每条差异可回溯至原单号与原记录 ID"),
+    }
 
+
+# ---------------------------------------------------------------------------
+# ERP economics 利润桥（03_profit_recon_erp_mapping.md）
+# sales-orders.economics: gross_cents / fee_cents / refund_cents /
+#   settlement_cents / cogs_cny_cents / fx_cny_per_usd
+# ---------------------------------------------------------------------------
+ECONOMICS_KEYS = ("gross_cents", "fee_cents", "refund_cents", "settlement_cents",
+                  "cogs_cny_cents", "fx_cny_per_usd")
+
+
+def _cents(v: Any) -> Decimal | None:
+    """分币值 → 元（严格解析；缺失/非法返回 None，不按 0 处理）。"""
+    if v in (None, ""):
+        return None
+    d = parse_decimal(v)
+    if d is None:
+        return None
+    return (d / Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def _opt_money(v: Any) -> Decimal | None:
+    if v in (None, ""):
+        return None
+    return parse_decimal(v)
+
+
+def economics_components(order: dict[str, Any], as_of: str | None = None) -> dict[str, Any]:
+    """解析单笔订单 economics 并完成成本汇率折算与 settlement 恒等式校验。"""
+    sn = str(order.get("order_sn") or "")
+    econ = order.get("economics")
+    base = {"order_sn": sn, "ok": False, "stop_reason": None, "missing_fields": [],
+            "economics": econ if isinstance(econ, dict) else None}
+    if not isinstance(econ, dict) or not econ:
+        base["stop_reason"] = "订单缺少 economics 经济快照（gross_cents 等），不以订单 amount 代替、不把未知成本/费用按 0 处理"
+        base["missing_fields"] = ["economics"]
+        return base
+    # 关键字段存在性/合法性校验：缺失或非法均阻断，不按 0 处理
+    parsed: dict[str, Decimal] = {}
+    for k in ECONOMICS_KEYS:
+        raw = econ.get(k)
+        if raw in (None, ""):
+            base["missing_fields"].append(k)
+            continue
+        d = parse_decimal(raw)
+        if d is None:
+            base["missing_fields"].append(k + "(非法)")
+            continue
+        parsed[k] = d
+    if base["missing_fields"]:
+        base["stop_reason"] = "economics 关键字段缺失/非法：" + "、".join(base["missing_fields"]) + "；不把未知成本/费用按 0 处理"
+        return base
+    gross = (parsed["gross_cents"] / Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
+    fee = (parsed["fee_cents"] / Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
+    refund = (parsed["refund_cents"] / Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
+    settlement = (parsed["settlement_cents"] / Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
+    cogs_cny = (parsed["cogs_cny_cents"] / Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
+    fx_rate = parsed["fx_cny_per_usd"]
+    order_date = str(order.get("order_time") or order.get("created_at") or "")[:10]
+    if fx_rate <= 0:
+        base["stop_reason"] = "economics.fx_cny_per_usd 非法（必须 > 0），停止折算"
+        base["missing_fields"] = ["fx_cny_per_usd"]
+        return base
+    fx = {"rate": float(fx_rate), "fx_date": order_date, "fx_source": "order_economics（该单保存汇率）",
+          "direction": "1 USD = rate CNY", "base_currency": "USD", "quote_currency": "CNY"}
+    cogs_usd, fx_meta = fx_convert(cogs_cny, fx, as_of=as_of or order_date or None)
+    if cogs_usd is None:
+        base["stop_reason"] = fx_meta.get("stop_reason") or "历史汇率折算失败"
+        base["missing_fields"] = ["fx_cny_per_usd", "order_time"]
+        base["fx"] = fx_meta
+        return base
+    net_sales = gross - refund
+    pre_ad_profit = net_sales - fee - cogs_usd
+    expected_settlement = gross - fee - refund
+    identity_ok = abs(settlement - expected_settlement) <= CENT
+    base.update({
+        "ok": True, "order_sn": sn, "currency": str(order.get("currency") or ""),
+        "order_time": order.get("order_time"), "order_date": order_date,
+        "gross_sales": gross, "fee_merged": fee, "refund": refund,
+        "settlement_cents_value": settlement, "cogs_cny": cogs_cny, "cogs_usd": cogs_usd,
+        "fx": fx_meta, "fx_rate": float(fx_rate),
+        "net_sales": net_sales, "pre_ad_profit": pre_ad_profit,
+        "settlement_identity_ok": identity_ok, "settlement_identity_expected": expected_settlement,
+        "settlement_identity_diff": fmt(settlement - expected_settlement),
+        "economics": econ,
+    })
+    return base
+
+
+def _economics_ad_fee(ad_fee: Any, ad_fee_basis: str | None, ad_fee_status: str | None) -> tuple[bool, Decimal, str]:
+    """返回 (广告费是否已确定, 金额, 口径说明)；未知时金额不进入正常贡献利润口径。"""
+    if ad_fee not in (None, ""):
+        d = parse_decimal(ad_fee)
+        if d is not None and d >= 0:
+            return True, d.quantize(CENT, rounding=ROUND_HALF_UP), (ad_fee_basis or "已扣（输入值）")
+    return False, Decimal("0"), (ad_fee_status or "未知（未分摊，不按 0 计入完整利润）")
+
+
+def _economics_scope(ad_known: bool) -> dict[str, str]:
+    return {
+        "折扣": "已含在标价",
+        "退款": "已扣",
+        "商品成本": "已扣",
+        "平台费": "已扣（合并）",
+        "履约费": "已扣（合并）",
+        "广告费": "已扣" if ad_known else "未知",
+    }
+
+
+def profit_bridge_from_economics(order: dict[str, Any], ad_fee: Any = None,
+                                 ad_fee_basis: str | None = None, ad_fee_status: str | None = None,
+                                 as_of: str | None = None) -> dict[str, Any]:
+    """FR-043 + 03 映射文档：按单订单 economics 计算利润桥（fee 合并行、成本汇率折算）。"""
+    comp = economics_components(order, as_of=as_of)
+    if not comp.get("ok"):
+        scope = _economics_scope(False)
+        scope.update({"商品成本": "未知", "平台费": "未知", "履约费": "未知", "广告费": "未知"})
+        return {"status": "STOPPED", "stop_reason": comp.get("stop_reason"), "order_sn": comp.get("order_sn"),
+                "missing_fields": comp.get("missing_fields") or [], "contribution_profit": None,
+                "contribution_rate": None, "fx": comp.get("fx"), "deduction_scope": scope,
+                "economics": comp.get("economics")}
+    ad_known, ad_val, ad_note = _economics_ad_fee(ad_fee, ad_fee_basis, ad_fee_status)
+    net_sales = comp["net_sales"]
+    if net_sales <= 0:
+        return {"status": "STOPPED", "stop_reason": "净销售 ≤ 0，不输出正常利润率",
+                "order_sn": comp["order_sn"], "net_sales": fmt(net_sales),
+                "contribution_profit": None, "contribution_rate": None,
+                "deduction_scope": _economics_scope(ad_known), "fx": comp["fx"]}
+    contribution = net_sales - comp["fee_merged"] - comp["cogs_usd"] - ad_val
+    rate = (contribution / net_sales).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    bridge = [
+        {"item": "标价销售（毛额）", "amount": fmt(comp["gross_sales"]), "note": "economics.gross_cents（已含折扣）"},
+        {"item": "退款", "amount": fmt(-comp["refund"]), "note": "economics.refund_cents"},
+        {"item": "净销售", "amount": fmt(net_sales)},
+        {"item": "费（平台费+履约费，合并）", "amount": fmt(-comp["fee_merged"]), "note": "economics.fee_cents 合并值"},
+        {"item": "商品成本（USD）", "amount": fmt(-comp["cogs_usd"]), "note": "cogs_cny_cents ÷ fx_cny_per_usd"},
+        {"item": "广告费" + ("" if ad_known else "（未分摊）"), "amount": fmt(-ad_val),
+         "note": ad_note if ad_known else "店铺/活动级费用，未分摊到单订单；不按 0 计入完整利润"},
+        {"item": "贡献利润" + ("" if ad_known else "（未扣未分摊广告费）"), "amount": fmt(contribution)},
+    ]
+    return {
+        "status": "ok", "source": "sales-orders.economics", "order_sn": comp["order_sn"],
+        "currency": comp["currency"], "order_time": comp.get("order_time"),
+        "gross_sales": fmt(comp["gross_sales"]), "discount": 0.0,
+        "refund": fmt(comp["refund"]), "net_sales": fmt(net_sales),
+        "fee": fmt(comp["fee_merged"]), "platform_fee": None, "fulfillment_fee": None,
+        "fee_note": "economics.fee_cents 为平台费+履约费合并值（已扣（合并））",
+        "cogs_usd": fmt(comp["cogs_usd"]), "cogs_cny": fmt(comp["cogs_cny"]),
+        "ad_fee": fmt(ad_val) if ad_known else None,
+        "ad_fee_status": "已扣" if ad_known else "未知（未分摊）",
+        "ad_fee_basis": ad_note,
+        "ad_fee_included_in_profit": fmt(ad_val) if ad_known else 0.0,
+        "profit_complete": bool(ad_known),
+        "settlement_cents": fmt(comp["settlement_cents_value"]),
+        "settlement_identity_ok": comp["settlement_identity_ok"],
+        "settlement_identity_expected": fmt(comp["settlement_identity_expected"]),
+        "settlement_identity_diff": comp["settlement_identity_diff"],
+        "fx": comp["fx"], "fx_rate": comp["fx_rate"],
+        "contribution_profit": fmt(contribution),
+        "contribution_rate": round(float(rate) * 100, 2),
+        "deduction_scope": _economics_scope(ad_known),
+        "bridge": bridge,
+        "evidence_note": ("按 economics 逐单口径计算；fee 为平台费+履约费合并值；"
+                          "广告费为店铺/活动级，未分摊时标记未知且不做完整利润认定"),
+        "economics": comp["economics"],
+    }
+
+
+def aggregate_sku_profit_bridge(orders: list[dict[str, Any]], sku: str, period_label: str | None = None,
+                                ad_fee: Any = None, ad_fee_basis: str | None = None,
+                                ad_fee_status: str | None = None, as_of: str | None = None) -> dict[str, Any]:
+    """按 SKU 汇总订单 economics 利润桥；缺失 economics / 汇率的订单单独暴露，不按 0 处理。"""
+    sku_norm = str(sku or "").strip()
+    matched, missing, identity_violations = [], [], []
+    totals = {"gross": Decimal("0"), "refund": Decimal("0"), "fee": Decimal("0"),
+              "cogs_usd": Decimal("0"), "cogs_cny": Decimal("0"), "net_sales": Decimal("0"),
+              "pre_ad_profit": Decimal("0")}
+    fx_rates: set[str] = set()
+    currencies: set[str] = set()
+    for order in orders or []:
+        items = order.get("item_list") or []
+        if sku_norm and not any(str(i.get("sku") or "").strip().casefold() == sku_norm.casefold() for i in items):
+            continue
+        comp = economics_components(order, as_of=as_of)
+        if not comp.get("ok"):
+            missing.append({"order_sn": str(order.get("order_sn") or ""), "reason": comp.get("stop_reason"),
+                            "missing_fields": comp.get("missing_fields") or []})
+            continue
+        matched.append(comp)
+        totals["gross"] += comp["gross_sales"]; totals["refund"] += comp["refund"]
+        totals["fee"] += comp["fee_merged"]; totals["cogs_usd"] += comp["cogs_usd"]
+        totals["cogs_cny"] += comp["cogs_cny"]; totals["net_sales"] += comp["net_sales"]
+        totals["pre_ad_profit"] += comp["pre_ad_profit"]
+        fx_rates.add(str(comp["fx_rate"]))
+        if comp.get("currency"):
+            currencies.add(str(comp["currency"]))
+        if not comp["settlement_identity_ok"]:
+            identity_violations.append({"order_sn": comp["order_sn"],
+                                        "settlement_cents": fmt(comp["settlement_cents_value"]),
+                                        "expected": fmt(comp["settlement_identity_expected"]),
+                                        "diff": comp["settlement_identity_diff"]})
+    if not matched:
+        scope = _economics_scope(False)
+        scope.update({"商品成本": "未知", "平台费": "未知", "履约费": "未知", "广告费": "未知"})
+        return {"status": "STOPPED", "stop_reason": "没有可用于利润桥的 economics 订单（缺失或非法），不把未知成本/费用按 0 处理",
+                "sku": sku_norm, "period": period_label, "order_count": len(orders or []),
+                "checked_orders": 0, "missing_count": len(missing), "missing_orders": missing[:50],
+                "deduction_scope": scope, "contribution_profit": None, "contribution_rate": None,
+                "settlement_identity_violations": identity_violations, "complete": False}
+    ad_known, ad_val, ad_note = _economics_ad_fee(ad_fee, ad_fee_basis, ad_fee_status)
+    net_sales = totals["net_sales"]
+    if net_sales <= 0:
+        return {"status": "STOPPED", "stop_reason": "净销售 ≤ 0，不输出正常利润桥",
+                "sku": sku_norm, "period": period_label, "checked_orders": len(matched),
+                "missing_count": len(missing), "missing_orders": missing[:50],
+                "net_sales": fmt(net_sales), "contribution_profit": None, "contribution_rate": None,
+                "deduction_scope": _economics_scope(ad_known), "complete": False,
+                "settlement_identity_violations": identity_violations}
+    contribution = totals["pre_ad_profit"] - ad_val
+    rate = (contribution / net_sales).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    bridge = [
+        {"item": "标价销售（毛额合计）", "amount": fmt(totals["gross"]), "note": "Σ economics.gross_cents（已含折扣）"},
+        {"item": "退款合计", "amount": fmt(-totals["refund"]), "note": "Σ economics.refund_cents"},
+        {"item": "净销售", "amount": fmt(net_sales)},
+        {"item": "费（平台费+履约费，合并）", "amount": fmt(-totals["fee"]), "note": "Σ economics.fee_cents 合并值"},
+        {"item": "商品成本（USD）", "amount": fmt(-totals["cogs_usd"]), "note": "Σ cogs_cny_cents ÷ 该单 fx_cny_per_usd"},
+        {"item": "广告费" + ("" if ad_known else "（未分摊）"), "amount": fmt(-ad_val),
+         "note": ad_note if ad_known else "广告费为店铺/活动级；未提供店铺广告费时标记未知/未分摊，不按 0 做完整利润认定"},
+        {"item": "贡献利润" + ("" if ad_known else "（未扣未分摊广告费）"), "amount": fmt(contribution)},
+    ]
+    order_details = [{
+        "order_sn": c["order_sn"], "order_time": c.get("order_time"), "currency": c.get("currency"),
+        "gross_sales": fmt(c["gross_sales"]), "fee": fmt(c["fee_merged"]), "refund": fmt(c["refund"]),
+        "cogs_usd": fmt(c["cogs_usd"]), "fx_rate": c["fx_rate"], "net_sales": fmt(c["net_sales"]),
+        "pre_ad_profit": fmt(c["pre_ad_profit"]),
+        "settlement_cents": fmt(c["settlement_cents_value"]),
+        "settlement_identity_ok": c["settlement_identity_ok"],
+    } for c in matched]
+    return {
+        "status": "ok", "source": "sales-orders.economics", "sku": sku_norm, "period": period_label,
+        "order_count": len(orders or []), "checked_orders": len(matched),
+        "missing_count": len(missing), "missing_orders": missing[:50],
+        "incomplete": bool(missing), "complete": not missing,
+        "currencies": sorted(currencies), "fx_rates": sorted(fx_rates),
+        "gross_sales": fmt(totals["gross"]), "discount": 0.0, "refund": fmt(totals["refund"]),
+        "net_sales": fmt(net_sales), "fee": fmt(totals["fee"]),
+        "cogs_usd": fmt(totals["cogs_usd"]), "cogs_cny": fmt(totals["cogs_cny"]),
+        "ad_fee": fmt(ad_val) if ad_known else None,
+        "ad_fee_status": "已扣" if ad_known else "未知（未分摊）",
+        "ad_fee_basis": ad_note,
+        "ad_fee_included_in_profit": fmt(ad_val) if ad_known else 0.0,
+        "profit_complete": bool(ad_known and not missing),
+        "contribution_profit": fmt(contribution),
+        "contribution_rate": round(float(rate) * 100, 2),
+        "deduction_scope": _economics_scope(ad_known),
+        "bridge": bridge,
+        "settlement_identity_violations": identity_violations,
+        "order_details": order_details,
+        "evidence_note": ("按 sales-orders.economics 逐单口径汇总；fee 为平台费+履约费合并值；"
+                          "缺失 economics/汇率的订单已单独列出且未按 0 计入；广告费按店铺级或标记未知/未分摊"),
+    }
+
+
+def reconcile_orders_with_ar(records: list[dict[str, Any]], extra_settlements: list[dict[str, Any]] | None = None,
+                             period_label: str | None = None) -> dict[str, Any]:
+    """03 映射文档：订单毛额（economics.gross_cents） vs ERP 应收 due_amount 对账。
+
+    - 匹配键：订单号 + 交易类型(sale) + 币种 + 周期；
+    - 退款单（refund_cents > 0）从主对账分流单独核对；
+    - 差异 = 预期 − 实际（正 = 应收少记，负 = 应收多记）；
+    - AR 金额字段缺失/为 null 保留待核实，不按 0 处理；evidence_status=mismatch 保留待核实。
+    """
+    diffs, unmatched_expected, unmatched_actual, pending_review, missing_economics = [], [], [], [], []
+    refund_orders, identity_violations, row_expansion = [], [], []
+    matched_count = 0
+    ar_seen: set[str] = set()
+    order_sns: set[str] = set()
+    for rec in records or []:
+        order = rec.get("order") or {}
+        ar_rows = rec.get("ar_rows")
+        ar = rec.get("ar") or None
+        ar_error = rec.get("ar_error")
+        sn = str(order.get("order_sn") or "")
+        if isinstance(ar_rows, list):
+            if ar_rows:
+                ar_seen.add(sn)
+            if len(ar_rows) > 1 and ar is None:
+                row_expansion.append({
+                    "order_sn": sn, "order_rows": 1, "ar_rows": len(ar_rows),
+                    "row_expansion_flag": True,
+                    "ars": [{"ar_id": a.get("id"), "due_amount": a.get("due_amount"),
+                             "recorded_paid": a.get("recorded_paid"), "balance": a.get("balance"),
+                             "evidence_status": a.get("evidence_status")} for a in ar_rows[:10]],
+                    "note": "同一订单存在多条应收记录（一单多次结算/拆分/退款），禁止只取第一条或按总额直接相减，需先按明细核对",
+                })
+            if len(ar_rows) == 1:
+                ar = ar_rows[0]
+            elif len(ar_rows) != 1:
+                ar = None
+        if sn:
+            order_sns.add(sn)
+        period = str(order.get("order_time") or order.get("created_at") or "")[:7] or period_label or ""
+        currency = str(order.get("currency") or "").upper()
+        econ = order.get("economics")
+        if not isinstance(econ, dict) or econ.get("gross_cents") in (None, ""):
+            missing_economics.append({"order_sn": sn, "period": period, "currency": currency,
+                                      "reason": "缺少 economics.gross_cents，阻断订单预期金额计算（不以订单 amount 代替）"})
+            continue
+        gross_d = _cents(econ.get("gross_cents"))
+        if gross_d is None:
+            missing_economics.append({"order_sn": sn, "period": period, "currency": currency,
+                                      "reason": "economics.gross_cents 非法"})
+            continue
+        fee_d = _cents(econ.get("fee_cents")) if econ.get("fee_cents") not in (None, "") else None
+        refund_d = _cents(econ.get("refund_cents")) if econ.get("refund_cents") not in (None, "") else None
+        settle_d = _cents(econ.get("settlement_cents")) if econ.get("settlement_cents") not in (None, "") else None
+        if fee_d is not None and refund_d is not None and settle_d is not None:
+            if abs(settle_d - (gross_d - fee_d - refund_d)) > CENT:
+                identity_violations.append({
+                    "order_sn": sn, "gross": fmt(gross_d), "fee": fmt(fee_d), "refund": fmt(refund_d),
+                    "settlement": fmt(settle_d), "expected_settlement": fmt(gross_d - fee_d - refund_d),
+                })
+        ar_unknown = []
+        ar_info = None
+        if ar is not None:
+            ar_seen.add(str(ar.get("order_sn") or sn))
+            due_d = _opt_money(ar.get("due_amount"))
+            paid_d = _opt_money(ar.get("recorded_paid"))
+            reversed_d = _opt_money(ar.get("reversed_amount"))
+            balance_d = _opt_money(ar.get("balance"))
+            for k, v in (("due_amount", due_d), ("recorded_paid", paid_d),
+                         ("reversed_amount", reversed_d), ("balance", balance_d)):
+                if v is None:
+                    ar_unknown.append(k)
+            ar_info = {
+                "ar_id": ar.get("id"), "order_sn": ar.get("order_sn"), "currency": ar.get("currency"),
+                "ordered_amount": fmt(_opt_money(ar.get("ordered_amount"))) if _opt_money(ar.get("ordered_amount")) is not None else None,
+                "due_amount": fmt(due_d) if due_d is not None else None,
+                "recorded_paid": fmt(paid_d) if paid_d is not None else None,
+                "reversed_amount": fmt(reversed_d) if reversed_d is not None else None,
+                "balance": fmt(balance_d) if balance_d is not None else None,
+                "evidence_status": ar.get("evidence_status"), "order_status": ar.get("order_status"),
+                "unknown_fields": ar_unknown,
+            }
+        if isinstance(ar_rows, list) and len(ar_rows) > 1:
+            pending_review.append({
+                "order_sn": sn, "category": "待核实", "row_expansion_flag": True,
+                "reason": f"同一订单存在 {len(ar_rows)} 条应收记录（行膨胀），需先按明细匹配，不直接相减",
+                "ar_rows": len(ar_rows),
+            })
+            continue
+        # 退款单分流
+        if refund_d is not None and refund_d > 0:
+            refund_orders.append({
+                "order_sn": sn, "period": period, "currency": currency,
+                "gross_sales": fmt(gross_d), "refund_expected": fmt(refund_d),
+                "settlement_expected": fmt(gross_d - (fee_d or Decimal("0")) - refund_d),
+                "ar": ar_info,
+                "reversed_amount_actual": (ar_info or {}).get("reversed_amount"),
+                "status": "待核实" if (ar is None or ar_error or ar_unknown or (ar_info or {}).get("evidence_status") == "mismatch") else "已分流核对",
+                "note": "refund_cents > 0 的退款单从主对账分流，单独列示核对",
+            })
+            continue
+        if ar is None:
+            if ar_error:
+                pending_review.append({"order_sn": sn, "reason": f"应收记录查询失败：{ar_error}"})
+            else:
+                unmatched_expected.append({
+                    "order_sn": sn, "transaction_type": "sale", "currency": currency, "period": period,
+                    "expected_amount": fmt(gross_d), "record_id": sn,
+                    "side": "unmatched_expected",
+                    "reason": "订单有预期（gross_cents）但未查询到应收记录（有预期无结算）",
+                })
+            continue
+        if str(ar.get("currency") or currency).upper() != currency:
+            pending_review.append({"order_sn": sn, "reason": f"订单币种 {currency} 与应收币种 {ar.get('currency')} 不一致",
+                                   "ar": ar_info})
+            continue
+        if ar_info["due_amount"] is None:
+            pending_review.append({"order_sn": sn, "reason": "应收 due_amount 缺失/待核实，不以 0 比较",
+                                   "ar": ar_info})
+            continue
+        actual_d = _opt_money(ar.get("due_amount"))
+        diff_d = gross_d - actual_d  # 03 文档口径：预期 − 实际（正=应收少记，负=应收多记）
+        evidence_bad = (ar_info.get("evidence_status") == "mismatch") or bool(ar_unknown)
+        if abs(diff_d) <= CENT:
+            if evidence_bad:
+                pending_review.append({
+                    "order_sn": sn, "reason": "金额一致但应收凭证/字段待核实（evidence_status="
+                                              f"{ar_info.get('evidence_status')}；缺失字段={ar_unknown}）",
+                    "expected": fmt(gross_d), "actual": fmt(actual_d), "ar": ar_info,
+                    "category": "待核实",
+                })
+            else:
+                matched_count += 1
+            continue
+        diffs.append({
+            "source_order_no": sn,
+            "source_record_id": str(ar.get("id") or sn),
+            "transaction_type": "sale", "currency": currency, "period": period,
+            "expected": fmt(gross_d), "actual": fmt(actual_d), "difference": fmt(diff_d),
+            "unit": currency,
+            "fee_rate_version": "不适用（毛额对毛额）/缺失",
+            "category": "hypothesis",
+            "sign_semantics": "收（毛额对毛额）",
+            "sign_semantics_validated": True,
+            "confirmed_cause": None,
+            "hypothesis": ("订单毛额与应收 due_amount 差异原因待核实（可能为应收漏记/优惠口径/退款或同步差异），"
+                           + ("应收 evidence_status=mismatch，需核对凭证" if evidence_bad else "未证实前不认定平台或客户责任")),
+            "next_evidence": ["核对应收 recorded_paid / balance 与收款凭证", "核对退款、优惠与订单毛额口径",
+                               "保留原订单号与应收记录 ID"],
+            "evidence_source": f"order:economics:{sn} / ar:id={ar.get('id')}",
+            "impact_scale": fmt(abs(diff_d)),
+            "actionability": 2 if evidence_bad else 3,
+            "evidence_complete": not evidence_bad,
+            "resolution_deadline": "月末回刷前",
+            "ar": ar_info,
+            "ar_unknown_fields": ar_unknown,
+        })
+    # 有结算无预期（外部提供的 AR 记录中订单号不在本次订单集合）
+    for st in extra_settlements or []:
+        if not isinstance(st, dict):
+            continue
+        sn = str(st.get("order_sn") or "")
+        if not sn or sn in order_sns or sn in ar_seen:
+            continue
+        due = _opt_money(st.get("due_amount"))
+        if due is None and st.get("actual_amount") not in (None, ""):
+            due = _opt_money(st.get("actual_amount"))
+        unmatched_actual.append({
+            "order_sn": sn, "transaction_type": "sale",
+            "currency": str(st.get("currency") or "").upper(), "period": str(st.get("period") or period_label or ""),
+            "actual_amount": fmt(due) if due is not None else None,
+            "record_id": str(st.get("id") or st.get("record_id") or sn),
+            "side": "unmatched_actual",
+            "reason": "存在应收/结算记录但无对应订单预期（有结算无预期）",
+        })
+    diffs.sort(key=lambda x: (-abs(float(x["difference"])), -int(x["actionability"])))
+    return {
+        "status": "ok", "source": "sales-orders.economics vs accounts-receivable.due_amount",
+        "period": period_label, "checked_orders": len(order_sns),
+        "matched_count": matched_count, "diff_count": len(diffs),
+        "diffs": diffs, "unmatched_expected": unmatched_expected,
+        "unmatched_actual": unmatched_actual, "refund_orders": refund_orders,
+        "missing_economics": missing_economics, "pending_review": pending_review,
+        "missing_economics_count": len(missing_economics),
+        "unmatched_expected_count": len(unmatched_expected),
+        "unmatched_actual_count": len(unmatched_actual),
+        "refund_order_count": len(refund_orders),
+        "pending_review_count": len(pending_review),
+        "row_expansion": row_expansion,
+        "row_expansion_count": len(row_expansion),
+        "settlement_identity_violations": identity_violations,
+        "note": ("口径：主对账预期=sales-orders.economics.gross_cents（毛额），实际=AR due_amount（毛应收），"
+                 "差异=预期−实际（正=应收少记，负=应收多记）；refund_cents>0 的退款单已分流；"
+                 "AR 金额缺失/为 null 或 evidence_status=mismatch 时保留待核实，不按 0 处理；"
+                 "对账相符不代表客户已付款或平台已结算"),
+    }
 
 def month_end_refresh(original: dict[str, Any], new_adjustments: dict[str, Any],
                       version: str = "v1", business_date: str | None = None, observed_at: str | None = None) -> dict[str, Any]:

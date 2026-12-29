@@ -25,18 +25,19 @@ class TestFinanceP0Fixes(unittest.TestCase):
         self.assertEqual(dispatch("finance", "profit_bridge", {"gross_sales": 1000, "cost_cny": 1400, "fx": None}).data["status"], "STOPPED")
         self.assertEqual(dispatch("finance", "profit_bridge", {"gross_sales": 1000}).data["status"], "STOPPED")
         orders = [{"order_no": "O-1", "transaction_type": "sale", "currency": "USD", "period": "2026-09",
-                   "expected_amount": 1000, "record_id": "ORD-1"}]
+                   "expected_amount": 1000, "record_id": "ORD-1", "sign_semantics": "收"}]
         settles = [{"order_no": "O-1", "transaction_type": "sale", "currency": "USD", "period": "2026-09",
-                    "actual_amount": 950, "record_id": "STL-1"}]
+                    "actual_amount": 950, "record_id": "STL-1", "sign_semantics": "收"}]
         r = dispatch("finance", "match_reconcile", {"orders": orders, "settlements": settles})
         json.dumps(r.to_dict())  # 不应抛 Decimal 序列化错误
         d = r.data["diffs"][0]
         self.assertIsInstance(d["impact_scale"], float)
         self.assertIn("evidence_source", d)
-        # 一对多不再把缺失侧按 0 造虚假差异
+        # 一对多/行膨胀且无明细键：不强行配对相减，转待核实
         r2 = dispatch("finance", "match_reconcile", {"orders": orders * 2, "settlements": settles})
-        self.assertEqual(len(r2.data["diffs"]), 1)
-        self.assertTrue(r2.data["unmatched"])
+        self.assertEqual(len(r2.data["diffs"]), 0)
+        self.assertTrue(r2.data["pending_review"])
+        self.assertTrue(r2.data["row_expansion"])
         # 多 SKU 混币种阻断
         self.assertEqual(dispatch("finance", "multi_sku_margin", {"items": [
             {"sku": "A", "net_sales": 100, "contribution_profit": 10, "currency": "USD"},
@@ -362,9 +363,9 @@ class TestFirstBatchReviewFixes(unittest.TestCase):
         self.assertEqual(fx["status"], "STOPPED")
         # matched_keys 按实际匹配 key 计数，不因行膨胀变负
         orders = [{"order_no": "O-1", "transaction_type": "sale", "currency": "USD", "period": "2026-09",
-                   "expected_amount": 100, "record_id": f"ORD-{i}"} for i in range(3)]
+                   "expected_amount": 100, "record_id": f"ORD-{i}", "sign_semantics": "收"} for i in range(3)]
         settles = [{"order_no": "O-1", "transaction_type": "sale", "currency": "USD", "period": "2026-09",
-                    "actual_amount": 90, "record_id": "STL-1"}]
+                    "actual_amount": 90, "record_id": "STL-1", "sign_semantics": "收"}]
         r = dispatch("finance", "match_reconcile", {"orders": orders, "settlements": settles}).data
         self.assertEqual(r["matched_keys"], 1)
         self.assertGreaterEqual(r["matched_keys"], 0)
@@ -375,8 +376,10 @@ class TestFirstBatchReviewFixes(unittest.TestCase):
             "settlements": [{"order_no": "O-2", "transaction_type": "sale", "currency": "USD", "period": "2026-09",
                              "actual_amount": 90, "record_id": "STL-1", "sign_semantics": "deduction"}],
         }).data
-        self.assertTrue(r2["diffs"])
-        self.assertFalse(r2["diffs"][0]["sign_semantics_validated"])
+        # 符号语义缺失不得进入金额比较，转待核实
+        self.assertEqual(r2["diffs"], [])
+        self.assertTrue(r2["pending_review"])
+        self.assertIn("符号语义", r2["pending_review"][0]["reason"])
         # USD 应收抽样带 currency=USD 过滤
         from shared.infrastructure import datasets as ds
         sample = ds.load_ar_sample(300)
@@ -650,6 +653,19 @@ class TestP0Fixes(unittest.TestCase):
                 self.assertTrue(chk["local_purchase"]["is_local"])
                 chk2 = dispatch("finance", "order_check", {"order_no": erp_no}).data
                 self.assertEqual(chk2["order_no"], po_id)
+                # 采购单详情：可按采购单号查看审批流转、ERP 回执、到货跟踪与补货计算
+                detail_svc = SupplyChainService(persist=True)
+                detail = detail_svc.handle("purchase_order_detail", {"po_id": po_id}, None).data
+                self.assertEqual(detail["po_id"], po_id)
+                self.assertEqual(detail["erp_po_no"], erp_no)
+                self.assertEqual(detail["approval_status"], "EXECUTED")
+                self.assertEqual(detail["erp_receipt"]["po_no"], erp_no)
+                self.assertIn("eta", detail["arrival"])
+                self.assertEqual(detail["approval"]["state"], "EXECUTED")
+                self.assertIn("suggested_qty", detail["calculation"])
+                with self.assertRaises(Exception) as nf:
+                    detail_svc.handle("purchase_order_detail", {"po_id": "PO-NOT-EXIST"}, None)
+                self.assertEqual(getattr(nf.exception, "http_status", None), 404)
                 # 对账结果附带本地生成采购单列表（不进入 ERP 应付口径）
                 rec = dispatch("finance", "reconcile", {}).data
                 self.assertTrue(any(x["po_id"] == po_id for x in rec["local_purchase_orders"]))

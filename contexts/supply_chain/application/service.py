@@ -27,6 +27,7 @@ from contexts.supply_chain.domain.classification import (
 from contexts.supply_chain.domain.control import POLICY_VERSIONS
 from contexts.supply_chain.application.orchestrator import SupplyOrchestrator
 from contexts.supply_chain.infrastructure import repository as ds
+from contexts.supply_chain.infrastructure import state_store
 
 def _today() -> str:
     return config.today().isoformat()
@@ -101,6 +102,7 @@ class SupplyChainService:
         "approve_order": {"label": "审批采购单", "description": "按状态机批准/驳回并恢复续跑（FR-032/035）", "params": {"run_id": "运行 ID", "actor": "审批人", "action": "approve|reject"}},
         "pending_approvals": {"label": "待审批采购单", "description": "列出停在 PENDING_APPROVAL 的采购草稿，供审批人批准/驳回（FR-029/032/035）", "params": {}},
         "purchase_orders": {"label": "采购单列表", "description": "列出供应链计划生成的采购单及审批/回执状态", "params": {"status": "可选，按状态筛选", "q": "可选，采购单号/回执号/SKU/供应商关键字"}},
+        "purchase_order_detail": {"label": "采购单详情", "description": "查看单张采购单完整详情（审批流转、ERP 回执、到货跟踪、补货计算与供应商理由）", "params": {"po_id": "采购单号 / 回执号 / 幂等键"}},
         "resume_run": {"label": "恢复运行", "description": "审批通过后从检查点恢复（仅 planner/admin，FR-036）"},
         "audit_ledger": {"label": "动作账本看板", "description": "多维过滤与聚合统计（FR-040）"},
         "policy_versions": {"label": "策略版本", "description": "查看策略版本与阈值（FR-039）"},
@@ -129,6 +131,8 @@ class SupplyChainService:
             return self._pending_approvals()
         if action == "purchase_orders":
             return self._purchase_orders(payload)
+        if action == "purchase_order_detail":
+            return self._purchase_order_detail(payload)
         if action == "resume_run":
             return self._resume_run(payload)
         if action == "audit_ledger":
@@ -364,6 +368,40 @@ class SupplyChainService:
             summary=f"共 {len(pos)} 张采购单（待审批 {counts.get('PENDING_APPROVAL', 0)}、已确认 {counts.get('confirmed', 0)}、已驳回 {counts.get('rejected', 0)}）",
             data={"purchase_orders": pos, "total": len(pos), "status_counts": counts,
                   "note": "采购单保存在系统数据库，记录审批与回执状态。"},
+            meta={"engine": "control-plane"},
+        )
+
+    def _purchase_order_detail(self, payload: dict[str, Any]) -> AgentResult:
+        po_id = str(payload.get("po_id") or payload.get("order_no") or "").strip()
+        if not po_id:
+            raise AgentError("INVALID_PAYLOAD", "po_id 不能为空")
+        order = state_store.get_purchase_order(po_id)
+        if not order:
+            raise AgentError("NOT_FOUND", f"未找到采购单：{po_id}", 404)
+        detail: dict[str, Any] = dict(order)
+        run = self._orch.runs.get(str(order.get("run_id") or ""))
+        if run:
+            repl = run.get("replenishment") if isinstance(run.get("replenishment"), dict) else {}
+            detail.update({
+                "run_id": run.get("run_id") or detail.get("run_id"),
+                "as_of": run.get("as_of"),
+                "role": run.get("role"),
+                "run_status": run.get("status"),
+                "checkpoint": run.get("checkpoint"),
+                "stop_reason": run.get("stop_reason"),
+                "approval": run.get("approval"),
+                "supplier": run.get("supplier"),
+                "replenishment": repl,
+                "calculation": repl.get("calculation"),
+                "arrival": run.get("arrival") or detail.get("payload", {}).get("arrival"),
+                "policy_version": repl.get("policy_version"),
+            })
+        else:
+            detail.setdefault("arrival", (detail.get("payload") or {}).get("arrival"))
+        return AgentResult(
+            agent=self.id, action="purchase_order_detail",
+            summary=f"采购单 {detail.get('po_id')}（{detail.get('sku_key') or '—'}）状态 {detail.get('status') or '—'}，审批 {detail.get('approval_status') or '—'}",
+            data=detail,
             meta={"engine": "control-plane"},
         )
 

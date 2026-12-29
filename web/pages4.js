@@ -25,6 +25,11 @@
 
   Pages.roles = async function renderRoles() {
     const view = $('#view'); const tk = token();
+    const curRole = (State.identity && State.identity.role) || 'admin';
+    if (curRole !== 'admin' && curRole !== 'maintainer') {
+      view.innerHTML = errorHTML('「用户与角色」仅管理员与维护人员可访问，请切换为管理员或维护人员角色后再试');
+      return;
+    }
     view.innerHTML = loadingHTML('加载用户与角色目录、权限矩阵与平台治理面板…');
     if (!State.roles) {
       try { State.roles = await api.get('/api/roles'); } catch (e) { if (alive(tk)) view.innerHTML = errorHTML(e.message); return; }

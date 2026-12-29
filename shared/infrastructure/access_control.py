@@ -127,6 +127,7 @@ ACTION_PERMISSIONS: dict[tuple[str, str], str] = {
     ("supply_chain", "approve_order"): SUPPLY_APPROVE,
     ("supply_chain", "pending_approvals"): READ,
     ("supply_chain", "purchase_orders"): READ,
+    ("supply_chain", "purchase_order_detail"): READ,
     ("supply_chain", "resume_run"): SUPPLY_RESUME,
     ("supply_chain", "audit_ledger"): READ,
     ("supply_chain", "policy_versions"): READ,
@@ -134,6 +135,8 @@ ACTION_PERMISSIONS: dict[tuple[str, str], str] = {
     # 利润与对账
     ("finance", "reconcile"): READ,
     ("finance", "sku_performance"): READ,
+    ("finance", "sku_profit_bridge"): READ,
+    ("finance", "settlement_reconcile"): READ,
     ("finance", "order_check"): READ,
     ("finance", "profit_bridge"): READ,
     ("finance", "fx_convert"): READ,

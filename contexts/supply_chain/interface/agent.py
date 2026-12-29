@@ -27,6 +27,7 @@ class SupplyChainAgent(BaseAgent):
         "approve_order": {"label": "审批采购单", "description": "按状态机批准/驳回并恢复续跑（FR-032/035）", "params": {"run_id": "运行 ID", "actor": "审批人", "action": "approve|reject"}},
         "pending_approvals": {"label": "待审批采购单", "description": "列出停在 PENDING_APPROVAL 的采购草稿，供审批人批准/驳回（FR-029/032/035）", "params": {}},
         "purchase_orders": {"label": "采购单列表", "description": "列出供应链计划生成的采购单及审批/回执状态", "params": {"status": "可选，按状态筛选", "q": "可选，采购单号/回执号/SKU/供应商关键字"}},
+        "purchase_order_detail": {"label": "采购单详情", "description": "查看单张采购单完整详情（审批流转、ERP 回执、到货跟踪、补货计算与供应商理由）", "params": {"po_id": "采购单号 / 回执号 / 幂等键"}},
         "resume_run": {"label": "恢复运行", "description": "审批通过后从检查点恢复（仅 planner/admin，FR-036）"},
         "audit_ledger": {"label": "动作账本看板", "description": "多维过滤与聚合统计（FR-040）"},
         "policy_versions": {"label": "策略版本", "description": "查看策略版本与阈值（FR-039）"},

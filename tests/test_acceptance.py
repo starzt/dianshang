@@ -869,15 +869,15 @@ class TestFinanceV12(unittest.TestCase):
 
     def test_gold_reconciliation_diffs_and_evidence(self):
         orders = [{"order_no": "O-1", "transaction_type": "sale", "currency": "USD", "period": "2026-09",
-                   "expected_amount": 1000, "record_id": "ORD-1"}]
+                   "expected_amount": 1000, "record_id": "ORD-1", "sign_semantics": "收"}]
         settlements = [{"order_no": "O-1", "transaction_type": "sale", "currency": "USD", "period": "2026-09",
-                        "actual_amount": 950, "record_id": "STL-1"}]
+                        "actual_amount": 950, "record_id": "STL-1", "sign_semantics": "收"}]
         r = dispatch("finance", "match_reconcile", {"orders": orders, "settlements": settlements})
         self.assertEqual(r.data["diff_count"], 1)
         diff = r.data["diffs"][0]
         self.assertEqual(diff["source_order_no"], "O-1")
         self.assertEqual(diff["source_record_id"], "STL-1")
-        self.assertEqual(diff["difference"], -50.0)
+        self.assertEqual(diff["difference"], 50.0)
         self.assertEqual(diff["fee_rate_version"], "缺失")
         self.assertIn("不认定平台收费错误", diff["hypothesis"])
         # 行膨胀检查

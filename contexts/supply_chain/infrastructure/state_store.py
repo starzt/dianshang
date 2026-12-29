@@ -139,6 +139,12 @@ def list_purchase_orders(limit: int = 200, status: str | None = None) -> list[di
     return _lpo.list_orders(limit=limit, status=status)
 
 
+def get_purchase_order(po_id: str) -> dict[str, Any] | None:
+    """按采购单号 / 回执号 / 幂等键读取单张本地采购单详情。"""
+    from shared.infrastructure import local_purchase_orders as _lpo
+    return _lpo.get_order(po_id)
+
+
 def get_purchase_order(order_no: str) -> dict[str, Any] | None:
     from shared.infrastructure import local_purchase_orders as _lpo
     return _lpo.get_order(order_no)

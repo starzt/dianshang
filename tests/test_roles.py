@@ -216,12 +216,28 @@ class TestRoleHttpApi(unittest.TestCase):
             raw = e.read().decode("utf-8")
             return e.code, json.loads(raw)
 
-    def test_roles_public_catalog(self):
+    def test_roles_catalog_admin_maintainer_and_public_options(self):
+        # 完整角色目录与权限矩阵：管理员与维护人员可查看，其他角色 403
         code, data = self._req("GET", "/api/roles")
         self.assertEqual(code, 200)
         self.assertEqual(len(data["roles"]), 11)
         self.assertEqual(data["default_role"], "admin")
         self.assertGreater(len(data["actions"]), 50)
+        code, data = self._req("GET", "/api/roles", role="maintainer")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(data["roles"]), 11)
+        for role in ("viewer", "planner", "buyer", "seller_operator", "approver",
+                     "finance", "ads_operator", "cs_agent", "safety_compliance"):
+            code, data = self._req("GET", "/api/roles", role=role)
+            self.assertEqual(code, 403, f"角色 {role} 不应访问 /api/roles")
+            self.assertEqual(data["error"]["code"], "FORBIDDEN")
+        # 角色切换器使用精简公开选项，不含权限矩阵
+        code, data = self._req("GET", "/api/role-options")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(data["roles"]), 11)
+        self.assertIn("admin", {r["key"] for r in data["roles"]})
+        self.assertNotIn("actions", data)
+        self.assertNotIn("permissions", data["roles"][0])
 
     def test_agent_permission_headers(self):
         code, data = self._req("POST", "/api/agent/selection", {"action": "ask", "payload": {"message": "帮我调研针织半身裙"}}, role="viewer")
